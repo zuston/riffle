@@ -386,13 +386,21 @@ impl HdfsStore {
         for file_status in files {
             let path = file_status.path.as_str();
             if file_status.is_dir {
-                Box::pin(self.delete_recursively(filesystem, path, file_prefix)).await?;
+                match Box::pin(self.delete_recursively(filesystem, path, file_prefix)).await {
+                    Ok(()) => {}
+                    Err(WorkerError::DIR_OR_FILE_NOT_FOUND(e)) => continue,
+                    Err(e) => return Err(e),
+                }
             } else {
                 if let Some(file_name) = Path::new(path).file_name() {
                     if let Some(file_name) = file_name.to_str() {
                         if file_name.starts_with(file_prefix) {
                             debug!("deleting file: {}", path);
-                            filesystem.delete_file(path).await?;
+                            match filesystem.delete_file(path).await {
+                                Ok(()) => {}
+                                Err(WorkerError::DIR_OR_FILE_NOT_FOUND(e)) => continue,
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                 }
