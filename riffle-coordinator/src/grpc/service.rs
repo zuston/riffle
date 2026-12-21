@@ -186,6 +186,19 @@ impl CoordinatorServer for DefaultCoordinatorServer {
 
         Ok(Response::new(GetShuffleServerListResponse {
             servers: server_ids,
+            available_server_ids: self
+                .cluster_manager
+                .list_available(&[])
+                .into_iter()
+                .map(|node| node.id)
+                .collect(),
+            draining_server_ids: servers
+                .iter()
+                .filter(|node| {
+                    node.status == crate::cluster::server_node::ServerStatus::Decommissioning
+                })
+                .map(|node| node.id.clone())
+                .collect(),
         }))
     }
 
@@ -591,6 +604,36 @@ mod tests {
         }) {
             assert!(coordinator.parse_assignment_request(request).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn membership_distinguishes_draining_from_unhealthy_workers() {
+        let coordinator = service();
+        for (id, status, healthy) in [("live", 0, true), ("busy", 1, false), ("sick", 4, false)] {
+            coordinator
+                .heartbeat(Request::new(ShuffleServerHeartBeatRequest {
+                    server_id: Some(ShuffleServerId {
+                        id: id.to_string(),
+                        ip: "127.0.0.1".to_string(),
+                        port: 1,
+                        ..Default::default()
+                    }),
+                    available_memory: 1,
+                    status,
+                    is_healthy: Some(healthy),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+        }
+        let response = coordinator
+            .get_shuffle_server_list(Request::new(()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.servers.len(), 3);
+        assert_eq!(response.available_server_ids, ["live"]);
+        assert_eq!(response.draining_server_ids, ["busy"]);
     }
 
     #[tokio::test]

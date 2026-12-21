@@ -456,6 +456,9 @@ message ApplicationInfoResponse {
 
 message GetShuffleServerListResponse {
   repeated ShuffleServerId servers = 1;
+  // Optional from the client's perspective. Old coordinators cannot confirm safe removal.
+  repeated string availableServerIds = 2;
+  repeated string drainingServerIds = 3;
 }
 
 message GetShuffleServerNumResponse {
@@ -561,7 +564,19 @@ message FetchRemoteStorageResponse {
   RemoteStorage remoteStorage = 2;
 }
 
+// This command is scoped to a specific Kubernetes Pod incarnation. Repeated calls
+// also poll the number of registered applications, without killing the worker.
+message SetWorkerDrainRequest {
+  string podUid = 1;
+  bool draining = 2;
+}
+
+message SetWorkerDrainResponse {
+  uint64 activeApplications = 1;
+}
+
 service ShuffleServerInternal {
+  rpc setWorkerDrain(SetWorkerDrainRequest) returns (SetWorkerDrainResponse);
   rpc decommission(DecommissionRequest) returns (DecommissionResponse);
   rpc cancelDecommission(CancelDecommissionRequest) returns (CancelDecommissionResponse);
 }

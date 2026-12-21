@@ -16,11 +16,15 @@ spec:
       storage: true
       subresources:
         status: {}
+        scale:
+          specReplicasPath: .spec.worker.replicas
+          statusReplicasPath: .status.replicas
       additionalPrinterColumns:
         - {name: Phase, type: string, jsonPath: .status.phase}
         - {name: Desired, type: integer, jsonPath: .spec.worker.replicas}
         - {name: Ready, type: integer, jsonPath: .status.readyReplicas}
         - {name: Registered, type: integer, jsonPath: .status.registeredReplicas}
+        - {name: Available, type: integer, jsonPath: .status.availableReplicas}
         - {name: Coordinator, type: string, jsonPath: .status.coordinatorEndpoint}
       schema:
         openAPIV3Schema:
@@ -54,9 +58,15 @@ spec:
                       type: integer
                       minimum: 1
                       maximum: 1000
-                      x-kubernetes-validations:
-                        - rule: self >= oldSelf
-                          message: Scale-down is disabled until Riffle supports safe draining.
+                    excludedNodes:
+                      description: Kubernetes node names excluded from this cluster's Workers only.
+                      type: array
+                      maxItems: 256
+                      x-kubernetes-list-type: set
+                      items:
+                        type: string
+                        maxLength: 253
+                        pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
                     memoryCapacity:
                       type: string
                       default: 128M
@@ -113,8 +123,18 @@ spec:
                 observedGeneration: {type: integer, format: int64}
                 phase: {type: string}
                 coordinatorEndpoint: {type: string}
+                replicas: {type: integer}
                 readyReplicas: {type: integer}
                 registeredReplicas: {type: integer}
+                availableReplicas: {type: integer}
+                drain:
+                  type: object
+                  required: [action, pod, uid]
+                  properties:
+                    action: {type: string, enum: [ScaleDown, Relocate]}
+                    pod: {type: string}
+                    uid: {type: string}
+                    activeApplications: {type: integer, format: int64, minimum: 0}
                 conditions:
                   type: array
                   x-kubernetes-list-type: map

@@ -6,5 +6,6 @@ spec:
   image: riffle-dev:local
   worker:
     replicas: 2
+    excludedNodes: []  # Kubernetes node names, e.g. [node-a, node-b]
     memoryCapacity: 128M
     storage: MEMORY_LOCALFILE

@@ -1,7 +1,7 @@
 """Validate the RiffleCluster fields used by the controller before writing child resources."""
 
 import re
-from typing import Annotated, Literal, Self, TypedDict
+from typing import Annotated, Literal, NotRequired, Self, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -49,13 +49,32 @@ class EphemeralDisk(SpecModel):
 type Disk = Annotated[HostPathDisk | EphemeralDisk, Field(discriminator="type")]
 
 
+type NodeName = Annotated[
+    str,
+    Field(
+        max_length=253,
+        pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+    ),
+]
+
+
 class WorkerSpec(SpecModel):
     replicas: int = Field(ge=1, le=1000)
+    excluded_nodes: list[NodeName] = Field(
+        default_factory=list, alias="excludedNodes", max_length=256
+    )
     memory_capacity: str = Field(
         default="128M", alias="memoryCapacity", pattern=r"^[1-9][0-9]{0,4}[MG]$"
     )
     storage: Literal["MEMORY", "MEMORY_LOCALFILE"] = "MEMORY_LOCALFILE"
     disks: list[Disk] | None = Field(default=None, min_length=1, max_length=32)
+
+    @field_validator("excluded_nodes")
+    @classmethod
+    def unique_nodes(cls, nodes: list[str]) -> list[str]:
+        if len(nodes) != len(set(nodes)):
+            raise ValueError("excludedNodes must be unique")
+        return nodes
 
     @model_validator(mode="after")
     def check_disks(self) -> Self:
@@ -82,7 +101,17 @@ class ReadyCondition(TypedDict):
     lastTransitionTime: str
 
 
+class Drain(TypedDict):
+    action: Literal["ScaleDown", "Relocate"]
+    pod: str
+    uid: str
+    activeApplications: NotRequired[int]
+
+
 class ClusterStatus(TypedDict):
+    drain: NotRequired[Drain]
+    replicas: int
+    availableReplicas: int
     observedGeneration: int
     phase: Literal["Ready", "Pending", "Blocked"]
     coordinatorEndpoint: str

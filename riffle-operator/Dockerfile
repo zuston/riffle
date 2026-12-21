@@ -11,6 +11,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/packages
 WORKDIR /app
 COPY --from=build /packages /packages
 COPY --from=build /build/uniffle_pb2*.py ./
-COPY riffle-operator/controller.py riffle-operator/resources.py riffle-operator/models.py ./
+COPY riffle-operator/controller.py riffle-operator/resources.py riffle-operator/models.py riffle-operator/maintenance.py ./
 USER 65532:65532
 ENTRYPOINT ["/packages/bin/kopf", "run", "--standalone", "controller.py"]

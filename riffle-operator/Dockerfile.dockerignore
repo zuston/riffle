@@ -4,3 +4,4 @@
 !riffle-operator/controller.py
 !riffle-operator/resources.py
 !riffle-operator/models.py
+!riffle-operator/maintenance.py
