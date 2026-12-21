@@ -197,10 +197,32 @@ def spill(server: ShuffleServerStub, app: str) -> None:
     )
 
 
+def hold(server: ShuffleServerStub, app: str) -> None:
+    register(server, app)
+    send(server, app, 0, b"previous shuffle")
+
+
+def check_drain(server: ShuffleServerStub, app: str) -> None:
+    check_memory(server, app, 0, b"previous shuffle")
+    send(server, app, 1, b"during drain")
+    check_memory(server, app, 1, b"during drain")
+    response = server.registerShuffle(
+        pb.ShuffleRegisterRequest(appId=app + "-late", shuffleId=1, user="smoke"), timeout=5
+    )
+    if response.status != pb.ACCESS_DENIED:
+        raise ValueError("Draining Worker accepted a new registration")
+    print("Existing app read/write verified, new registration rejected")
+
+
 if __name__ == "__main__":
-    if sys.argv[1] in ("--spill", "--unregister"):
+    actions = {
+        "--spill": spill,
+        "--hold": hold,
+        "--check-drain": check_drain,
+        "--unregister": unregister,
+    }
+    if sys.argv[1] in actions:
         with grpc.insecure_channel(sys.argv[2]) as channel:
-            action = spill if sys.argv[1] == "--spill" else unregister
-            action(ShuffleServerStub(channel), sys.argv[3])
+            actions[sys.argv[1]](ShuffleServerStub(channel), sys.argv[3])
     else:
         check(sys.argv[1], int(sys.argv[2]))

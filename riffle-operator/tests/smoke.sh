@@ -4,8 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export KUBECONFIG="$PWD/.local/kubeconfig"
 
+profile=${PROFILE:-riffle-dev}
+[[ "$profile" == riffle-dev || "$profile" == riffle-drain ]]
 riffle_kubectl() {
-    kubectl --context=riffle-dev --namespace=riffle-system "$@"
+    kubectl --context="$profile" --namespace=riffle-system "$@"
 }
 
 name=$(riffle_kubectl create -f - -o jsonpath='{.metadata.name}' <<'YAML'
@@ -32,21 +34,18 @@ wait_ready() {
 }
 wait_ready 1
 first_uid=$(riffle_kubectl get pod "$name-worker-0" -o jsonpath='{.metadata.uid}')
-riffle_kubectl patch rifflecluster "$name" --type=merge -p '{"spec":{"worker":{"replicas":2}}}'
+riffle_kubectl scale "rifflecluster/$name" --replicas=2
 wait_ready 2
 test "$first_uid" = "$(riffle_kubectl get pod "$name-worker-0" -o jsonpath='{.metadata.uid}')"
 
-# Only ask the API server to validate the negative case.
-if result=$(riffle_kubectl patch rifflecluster "$name" --dry-run=server --type=merge \
-        -p '{"spec":{"worker":{"replicas":1}}}' 2>&1); then
-    echo 'Scale-down unexpectedly passed validation' >&2
-    exit 1
-fi
-echo "$result" | grep -F 'Scale-down is disabled'
+riffle_kubectl patch rifflecluster "$name" --type=merge -p '{"spec":{"worker":{"replicas":1}}}'
+wait_ready 1
+riffle_kubectl wait --for=delete "pod/$name-worker-1" --timeout=60s
+test "$first_uid" = "$(riffle_kubectl get pod "$name-worker-0" -o jsonpath='{.metadata.uid}')"
 
 riffle_kubectl delete configmap "$name-config"
 riffle_kubectl wait --for=create "configmap/$name-config" --timeout=60s
-riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator:21000" 2 < tests/shuffle.py
+riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator:21000" 1 < tests/shuffle.py
 cleanup
 trap - EXIT
 riffle_kubectl wait --for=delete "statefulset/$name-worker" "deployment/$name-coordinator" \

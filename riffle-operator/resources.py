@@ -186,6 +186,7 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
     if is_worker:
         container.env = [
             field_env("WORKER_IP", "status.podIP"),
+            field_env("RIFFLE_POD_UID", "metadata.uid"),
             core.EnvVar(name="GRPC_PARALLELISM", value="2"),
         ]
         # DNS may not be ready when the node restarts.
@@ -202,6 +203,23 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
                 ],
             )
         ]
+        if spec.worker.excluded_nodes:
+            # matchFields supports a single name per requirement. AND them in one term.
+            term = core.NodeSelectorTerm(
+                matchFields=[
+                    core.NodeSelectorRequirement(
+                        key="metadata.name", operator="NotIn", values=[node]
+                    )
+                    for node in sorted(spec.worker.excluded_nodes)
+                ]
+            )
+            pod.affinity = core.Affinity(
+                nodeAffinity=core.NodeAffinity(
+                    requiredDuringSchedulingIgnoredDuringExecution=core.NodeSelector(
+                        nodeSelectorTerms=[term]
+                    )
+                )
+            )
         mount_worker_storage(pod, spec.worker)
     return core.PodTemplateSpec(metadata=ObjectMeta(labels=labels(name, component)), spec=pod)
 
