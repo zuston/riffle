@@ -1,0 +1,10 @@
+apiVersion: riffle.io/v1alpha1
+kind: RiffleCluster
+metadata:
+  name: demo
+spec:
+  image: riffle-dev:local
+  worker:
+    replicas: 2
+    memoryCapacity: 128M
+    storage: MEMORY_LOCALFILE

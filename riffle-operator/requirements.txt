@@ -1,0 +1,5 @@
+kopf==1.45.2
+lightkube==1.0.3
+grpcio==1.86.1
+protobuf==7.37.0
+pydantic==2.14.4

@@ -1,0 +1,253 @@
+"""Render the resources for one namespaced RiffleCluster."""
+
+import json
+from collections.abc import Iterator
+from textwrap import dedent
+from typing import Literal
+
+from lightkube.models import apps_v1 as apps
+from lightkube.models import core_v1 as core
+from lightkube.models.meta_v1 import LabelSelector, ObjectMeta
+from lightkube.resources.apps_v1 import Deployment, StatefulSet
+from lightkube.resources.core_v1 import ConfigMap, Service
+
+from models import ClusterMetadata, ClusterSpec, EphemeralDisk, WorkerSpec
+
+type ManagedResource = ConfigMap | Service | Deployment | StatefulSet
+type Component = Literal["worker", "coordinator"]
+
+COORDINATOR_PORT = 21000
+WORKER_PORT = 21100
+HTTP_PORT = 19998
+URPC_PORT = 22200
+
+
+def coordinator_endpoint(name: str) -> str:
+    return f"{name}-coordinator:{COORDINATOR_PORT}"
+
+
+def data_paths(worker: WorkerSpec) -> list[str]:
+    if worker.storage == "MEMORY":
+        return []
+    if worker.disks is None:
+        return ["/data/riffle"]
+    return [f"/data/riffle-{i}" for i in range(len(worker.disks))]
+
+
+def worker_config(name: str, worker: WorkerSpec) -> str:
+    config = dedent(f"""\
+        store_type = "{worker.storage}"
+        grpc_port = {WORKER_PORT}
+        urpc_port = {URPC_PORT}
+        http_port = {HTTP_PORT}
+        coordinator_quorum = ["{coordinator_endpoint(name)}"]
+        fallback_random_ports_enable = false
+        conf_reload_enable = false
+
+        [urpc_config]
+        get_index_rpc_version = "V2"
+
+        [memory_store]
+        capacity = "{worker.memory_capacity}"
+
+        [runtime_config]
+        read_thread_num = 2
+        localfile_write_thread_num = 2
+        http_thread_num = 1
+        default_thread_num = 2
+        dispatch_thread_num = 1
+    """)
+    if worker.storage == "MEMORY_LOCALFILE":
+        config += f"""
+[localfile_store]
+data_paths = {json.dumps(data_paths(worker))}
+min_number_of_available_disks = 1
+write_concurrency_per_disk = 2
+direct_io_append_enable = false
+"""
+    return config
+
+
+def labels(name: str, component: str) -> dict[str, str]:
+    return {"app.kubernetes.io/instance": name, "app.kubernetes.io/component": component}
+
+
+def field_env(name: str, field: str) -> core.EnvVar:
+    ref = core.ObjectFieldSelector(apiVersion="v1", fieldPath=field)
+    return core.EnvVar(name=name, valueFrom=core.EnvVarSource(fieldRef=ref))
+
+
+def mount_worker_storage(pod: core.PodSpec, worker: WorkerSpec) -> None:
+    container = pod.containers[0]
+    mounts = container.volumeMounts
+    volumes = pod.volumes
+    assert mounts is not None and volumes is not None
+    paths = data_paths(worker)
+    if not paths:
+        return
+    if worker.disks is None:
+        mounts.append(core.VolumeMount(name="data", mountPath=paths[0]))
+        volumes.append(core.Volume(name="data", emptyDir=core.EmptyDirVolumeSource()))
+        return
+
+    subdir = "$(POD_NAME)-$(POD_UID)"
+    roots: list[core.VolumeMount] = []
+    for i, disk in enumerate(worker.disks):
+        name = f"data-{i}"
+        if isinstance(disk, EphemeralDisk):
+            # Each Pod owns its own claim, even when a StatefulSet reuses the Pod name.
+            claim = core.PersistentVolumeClaimSpec(
+                accessModes=["ReadWriteOnce"],
+                storageClassName=disk.storage_class_name,
+                resources=core.VolumeResourceRequirements(requests={"storage": disk.size}),
+            )
+            source = core.EphemeralVolumeSource(
+                volumeClaimTemplate=core.PersistentVolumeClaimTemplate(spec=claim)
+            )
+            volumes.append(core.Volume(name=name, ephemeral=source))
+            mounts.append(core.VolumeMount(name=name, mountPath=paths[i]))
+        else:
+            host = core.HostPathVolumeSource(path=disk.path, type="Directory")
+            volumes.append(core.Volume(name=name, hostPath=host))
+            roots.append(core.VolumeMount(name=name, mountPath=paths[i]))
+            mounts.append(core.VolumeMount(name=name, mountPath=paths[i], subPathExpr=subdir))
+
+    if not roots:
+        return
+
+    identity = [field_env("POD_NAME", "metadata.name"), field_env("POD_UID", "metadata.uid")]
+    assert container.env is not None and pod.initContainers is not None
+    container.env.extend(identity)
+    # Prepare a private subdirectory as the Worker UID. Never chown or purge the roots.
+    pod.initContainers.append(
+        core.Container(
+            name="prepare-disks",
+            image=container.image,
+            imagePullPolicy=container.imagePullPolicy,
+            securityContext=container.securityContext,
+            volumeMounts=roots,
+            env=identity,
+            command=[
+                "bash",
+                "-ec",
+                dedent("""\
+            umask 077
+            for root in "$@"; do
+                dir="$root/$0"
+                test ! -L "$dir"
+                mkdir -p -- "$dir"
+                test -w "$dir"
+            done
+        """),
+                subdir,
+                *(mount.mountPath for mount in roots),
+            ],
+        )
+    )
+
+
+def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.PodTemplateSpec:
+    is_worker = component == "worker"
+    ports = {"grpc": COORDINATOR_PORT, "http": 20020}
+    memory_mib = 128
+    if is_worker:
+        ports = {"grpc": WORKER_PORT, "http": HTTP_PORT, "urpc": URPC_PORT}
+        capacity = spec.worker.memory_capacity
+        memory_mib += int(capacity[:-1]) * (1024 if capacity.endswith("G") else 1)
+
+    container = core.Container(
+        name=component,
+        image=spec.image,
+        imagePullPolicy="IfNotPresent",
+        command=["riffle-server" if is_worker else "riffle-coordinator"],
+        args=["--config", f"/etc/riffle/{component}.toml"],
+        volumeMounts=[core.VolumeMount(name="config", mountPath="/etc/riffle", readOnly=True)],
+        ports=[core.ContainerPort(name=key, containerPort=port) for key, port in ports.items()],
+        readinessProbe=core.Probe(tcpSocket=core.TCPSocketAction(port="grpc"), periodSeconds=3),
+        securityContext=core.SecurityContext(
+            allowPrivilegeEscalation=False, capabilities=core.Capabilities(drop=["ALL"])
+        ),
+        resources=core.ResourceRequirements(requests={"cpu": "100m", "memory": f"{memory_mib}Mi"}),
+    )
+    pod = core.PodSpec(
+        automountServiceAccountToken=False,
+        securityContext=core.PodSecurityContext(
+            runAsNonRoot=True,
+            runAsUser=65532,
+            runAsGroup=65532,
+            fsGroup=65532,
+            seccompProfile=core.SeccompProfile(type="RuntimeDefault"),
+        ),
+        containers=[container],
+        volumes=[
+            core.Volume(name="config", configMap=core.ConfigMapVolumeSource(name=f"{name}-config"))
+        ],
+    )
+    if is_worker:
+        container.env = [
+            field_env("WORKER_IP", "status.podIP"),
+            core.EnvVar(name="GRPC_PARALLELISM", value="2"),
+        ]
+        # DNS may not be ready when the node restarts.
+        pod.initContainers = [
+            core.Container(
+                name="wait-for-coordinator",
+                image=spec.image,
+                imagePullPolicy=container.imagePullPolicy,
+                securityContext=container.securityContext,
+                command=[
+                    "bash",
+                    "-c",
+                    f"until (: >/dev/tcp/{name}-coordinator/{COORDINATOR_PORT}); do sleep 2; done",
+                ],
+            )
+        ]
+        mount_worker_storage(pod, spec.worker)
+    return core.PodTemplateSpec(metadata=ObjectMeta(labels=labels(name, component)), spec=pod)
+
+
+def resources(meta: ClusterMetadata, spec: ClusterSpec) -> Iterator[ManagedResource]:
+    """Render in dependency order. The controller waits for the coordinator before workers."""
+    name = meta.name
+
+    def metadata(component: str) -> ObjectMeta:
+        return ObjectMeta(
+            name=f"{name}-{component}", namespace=meta.namespace, labels=labels(name, component)
+        )
+
+    yield ConfigMap(
+        metadata=metadata("config"),
+        data={
+            "coordinator.toml": f"grpc_port = {COORDINATOR_PORT}\nhttp_port = 20020\n",
+            "worker.toml": worker_config(name, spec.worker),
+        },
+    )
+    for component, port in (("coordinator", COORDINATOR_PORT), ("worker", WORKER_PORT)):
+        yield Service(
+            metadata=metadata(component),
+            spec=core.ServiceSpec(
+                selector=labels(name, component),
+                ports=[core.ServicePort(name="grpc", port=port, targetPort="grpc")],
+                clusterIP="None" if component == "worker" else None,
+            ),
+        )
+
+    yield Deployment(
+        metadata=metadata("coordinator"),
+        spec=apps.DeploymentSpec(
+            replicas=1,
+            strategy=apps.DeploymentStrategy(type="Recreate"),
+            selector=LabelSelector(matchLabels=labels(name, "coordinator")),
+            template=pod_template(name, spec, "coordinator"),
+        ),
+    )
+    yield StatefulSet(
+        metadata=metadata("worker"),
+        spec=apps.StatefulSetSpec(
+            serviceName=f"{name}-worker",
+            replicas=spec.worker.replicas,
+            selector=LabelSelector(matchLabels=labels(name, "worker")),
+            updateStrategy=apps.StatefulSetUpdateStrategy(type="OnDelete"),
+            template=pod_template(name, spec, "worker"),
+        ),
+    )

@@ -1,0 +1,9 @@
+-r requirements.txt
+grpcio-tools==1.86.1
+# protoc plugin for sync/async gRPC .pyi files consumed by ty.
+mypy-protobuf==5.1.0
+types-grpcio==1.86.1.20261217
+types-protobuf==7.37.0.20261218
+types-PyYAML==6.0.12.20261220
+ruff==0.17.8
+ty==1.5.0

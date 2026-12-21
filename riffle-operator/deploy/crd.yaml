@@ -1,0 +1,131 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: riffleclusters.riffle.io
+spec:
+  group: riffle.io
+  scope: Namespaced
+  names:
+    kind: RiffleCluster
+    plural: riffleclusters
+    singular: rifflecluster
+    shortNames: [riffle]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - {name: Phase, type: string, jsonPath: .status.phase}
+        - {name: Desired, type: integer, jsonPath: .spec.worker.replicas}
+        - {name: Ready, type: integer, jsonPath: .status.readyReplicas}
+        - {name: Registered, type: integer, jsonPath: .status.registeredReplicas}
+        - {name: Coordinator, type: string, jsonPath: .status.coordinatorEndpoint}
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          x-kubernetes-validations:
+            - rule: "self.metadata.name.matches('^[a-z]([-a-z0-9]{0,46}[a-z0-9])?$')"
+              message: Use a DNS label starting with a letter and at most 48 characters.
+          properties:
+            spec:
+              type: object
+              required: [image, worker]
+              properties:
+                image:
+                  type: string
+                  minLength: 1
+                  description: Container image containing both Riffle executables.
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: Image upgrades require a maintenance window.
+                worker:
+                  type: object
+                  required: [replicas]
+                  x-kubernetes-validations:
+                    - rule: "!has(self.disks) || self.storage == 'MEMORY_LOCALFILE'"
+                      message: Worker disks require MEMORY_LOCALFILE storage.
+                    - rule: "has(self.disks) == has(oldSelf.disks) && (!has(self.disks) || self.disks == oldSelf.disks)"
+                      message: Worker disks are immutable. Create a new cluster to change mounts.
+                  properties:
+                    replicas:
+                      type: integer
+                      minimum: 1
+                      maximum: 1000
+                      x-kubernetes-validations:
+                        - rule: self >= oldSelf
+                          message: Scale-down is disabled until Riffle supports safe draining.
+                    memoryCapacity:
+                      type: string
+                      default: 128M
+                      pattern: '^[1-9][0-9]{0,4}[MG]$'
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Worker memory is immutable.
+                    storage:
+                      type: string
+                      enum: [MEMORY, MEMORY_LOCALFILE]
+                      default: MEMORY_LOCALFILE
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Worker storage is immutable.
+                    disks:
+                      description: Ordered Worker volumes. Omit for emptyDir. Each ephemeral entry requests a new PVC per Pod.
+                      type: array
+                      minItems: 1
+                      maxItems: 32
+                      x-kubernetes-list-type: atomic
+                      x-kubernetes-validations:
+                        - rule: "self.all(d, !has(d.path) || self.exists_one(other, has(other.path) && other.path == d.path))"
+                          message: Worker hostPath directories must be unique.
+                      items:
+                        type: object
+                        required: [type]
+                        x-kubernetes-validations:
+                          - rule: "self.type != 'hostPath' || (has(self.path) && !has(self.storageClassName) && !has(self.size))"
+                            message: hostPath requires path and forbids storageClassName and size.
+                          - rule: "self.type != 'ephemeral' || (!has(self.path) && has(self.storageClassName) && has(self.size))"
+                            message: ephemeral requires storageClassName and size and forbids path.
+                        properties:
+                          type:
+                            type: string
+                            enum: [hostPath, ephemeral]
+                          path:
+                            type: string
+                            maxLength: 256
+                            pattern: '^(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$'
+                          storageClassName:
+                            type: string
+                            maxLength: 253
+                            pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                          size:
+                            type: string
+                            maxLength: 64
+                            description: Positive Kubernetes storage quantity per Worker Pod, e.g. 10Gi or 1Ti.
+                            x-kubernetes-validations:
+                              - rule: "isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))"
+                                message: Volume size must be a positive Kubernetes quantity.
+            status:
+              type: object
+              properties:
+                observedGeneration: {type: integer, format: int64}
+                phase: {type: string}
+                coordinatorEndpoint: {type: string}
+                readyReplicas: {type: integer}
+                registeredReplicas: {type: integer}
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type: {type: string}
+                      status: {type: string}
+                      reason: {type: string}
+                      message: {type: string}
+                      lastTransitionTime: {type: string, format: date-time}
+                      observedGeneration: {type: integer, format: int64}
