@@ -1,0 +1,6 @@
+**
+!riffle-proto/proto/uniffle.proto
+!riffle-operator/requirements.txt
+!riffle-operator/controller.py
+!riffle-operator/resources.py
+!riffle-operator/models.py
