@@ -130,6 +130,19 @@ def worker_counts(pods: list[Pod], owner_uid: str, registered: set[str]) -> tupl
     return replicas, ready, len(worker_ids & registered)
 
 
+def scheduling_failure(pod: Pod) -> str | None:
+    if not pod.metadata or pod.metadata.deletionTimestamp or not pod.status:
+        return None
+    for condition in pod.status.conditions or []:
+        if (
+            condition.type == "PodScheduled"
+            and condition.status == "False"
+            and condition.reason == "Unschedulable"
+        ):
+            return f"{pod.metadata.name}: {condition.message or 'No eligible node'}"
+    return None
+
+
 @dataclass(frozen=True)
 class Observation:
     reason: Literal[
@@ -137,6 +150,7 @@ class Observation:
         "CoordinatorUnavailable",
         "WorkersRegistered",
         "WaitingForWorkers",
+        "Unschedulable",
         "Blocked",
     ]
     message: str
@@ -188,6 +202,11 @@ async def sync_cluster(
     for manifest in resources(meta, spec):
         obj = await ensure(client, meta, manifest)
         if isinstance(obj, Deployment) and not (obj.status and obj.status.readyReplicas):
+            async for pod in client.list(
+                Pod, namespace=namespace, labels={**labels(name, "coordinator")}
+            ):
+                if failure := scheduling_failure(pod):
+                    return Observation("Unschedulable", failure)
             return Observation("StartingCoordinator", "Waiting for the coordinator gRPC listener")
         if isinstance(obj, StatefulSet) and obj.metadata:
             worker_uid = obj.metadata.uid
@@ -213,6 +232,9 @@ async def sync_cluster(
         return Observation(
             "WorkersRegistered", "All workers ready and registered", ready, registered, replicas
         )
+    for pod in pods:
+        if owned_by(pod, worker_uid) and (failure := scheduling_failure(pod)):
+            return Observation("Unschedulable", failure, ready, registered, replicas)
     return Observation(
         "WaitingForWorkers",
         f"Desired {desired}, ready {ready}, registered {registered}, service available {available}",

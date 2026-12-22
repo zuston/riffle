@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Annotated, ClassVar, Literal, Self, TypedDict
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -117,11 +118,79 @@ class ComputeResources(SpecModel):
         return self
 
 
+LABEL_NAME = re.compile(r"[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
+DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?")
+
+
+def label_key(key: str) -> str:
+    prefix, separator, name = key.rpartition("/")
+    if not LABEL_NAME.fullmatch(name) or (
+        separator
+        and (len(prefix) > 253 or not all(DNS_LABEL.fullmatch(p) for p in prefix.split(".")))
+    ):
+        raise ValueError("expected a Kubernetes label key")
+    return key
+
+
+type LabelKey = Annotated[str, AfterValidator(label_key)]
+type LabelValue = Annotated[str, Field(pattern=rf"^({LABEL_NAME.pattern})?$")]
+
+
+class TolerationSpec(SpecModel):
+    key: LabelKey | Literal[""] = ""
+    operator: Literal["Equal", "Exists"] = "Equal"
+    value: LabelValue = ""
+    effect: Literal["NoSchedule", "PreferNoSchedule", "NoExecute", ""] = ""
+    toleration_seconds: int | None = Field(
+        default=None, alias="tolerationSeconds", ge=0, le=2**63 - 1
+    )
+
+    @model_validator(mode="after")
+    def check_toleration(self) -> Self:
+        if not self.key and self.operator != "Exists":
+            raise ValueError("an empty key requires operator Exists")
+        if self.operator == "Exists" and self.value:
+            raise ValueError("operator Exists requires an empty value")
+        if self.toleration_seconds is not None and self.effect != "NoExecute":
+            raise ValueError("tolerationSeconds requires effect NoExecute")
+        return self
+
+
+class SpreadConstraint(SpecModel):
+    topology_key: LabelKey = Field(alias="topologyKey")
+    max_skew: int = Field(default=1, alias="maxSkew", ge=1, le=2**31 - 1)
+    when_unsatisfiable: Literal["DoNotSchedule", "ScheduleAnyway"] = Field(
+        default="ScheduleAnyway", alias="whenUnsatisfiable"
+    )
+    min_domains: int | None = Field(default=None, alias="minDomains", ge=1, le=2**31 - 1)
+
+    @model_validator(mode="after")
+    def check_domains(self) -> Self:
+        if self.min_domains is not None and self.when_unsatisfiable != "DoNotSchedule":
+            raise ValueError("minDomains requires DoNotSchedule")
+        return self
+
+
 class ComponentSpec(SpecModel):
+    node_selector: dict[LabelKey, LabelValue] = Field(default_factory=dict, alias="nodeSelector")
+    tolerations: list[TolerationSpec] = Field(default_factory=list, max_length=64)
+    pod_anti_affinity: Literal["disabled", "preferred", "required"] = Field(
+        default="disabled", alias="podAntiAffinity"
+    )
+    topology_spread_constraints: list[SpreadConstraint] = Field(
+        default_factory=list, alias="topologySpreadConstraints", max_length=64
+    )
     resources: ComputeResources = Field(default_factory=ComputeResources)
     config: NativeConfig = Field(default_factory=dict)
     protected: ClassVar[frozenset[str]] = frozenset({"grpc_port", "http_port"})
     tables: ClassVar[frozenset[str]] = frozenset()
+
+    @field_validator("topology_spread_constraints")
+    @classmethod
+    def unique_spreads(cls, constraints: list[SpreadConstraint]) -> list[SpreadConstraint]:
+        if len({(c.topology_key, c.when_unsatisfiable) for c in constraints}) != len(constraints):
+            raise ValueError("topologyKey and whenUnsatisfiable pairs must be unique")
+        return constraints
 
     @field_validator("config", mode="before")
     @classmethod

@@ -48,6 +48,77 @@ spec:
                   type: object
                   default: {}
                   properties:
+                    nodeSelector: &nodeSelector
+                      description: Require every node label to match. Values must be strings.
+                      type: object
+                      default: {}
+                      additionalProperties: &labelValue
+                        type: string
+                        maxLength: 63
+                        pattern: '^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$'
+                      x-kubernetes-validations:
+                        - rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
+                          message: Use valid Kubernetes label keys.
+                        - &immutableScheduling
+                          rule: self == oldSelf
+                          message: Scheduling settings are immutable. Create a new cluster to change them.
+                    tolerations: &tolerations
+                      description: Taints this component may tolerate on selected nodes.
+                      type: array
+                      maxItems: 64
+                      default: []
+                      x-kubernetes-list-type: atomic
+                      x-kubernetes-validations: [*immutableScheduling]
+                      items:
+                        type: object
+                        properties:
+                          key:
+                            type: string
+                            maxLength: 317
+                            x-kubernetes-validations:
+                              - rule: "self == '' || !format.qualifiedName().validate(self).hasValue()"
+                                message: Use a valid taint key.
+                          operator: {type: string, enum: [Equal, Exists], default: Equal}
+                          value: *labelValue
+                          effect: {type: string, enum: [NoSchedule, PreferNoSchedule, NoExecute, ""]}
+                          tolerationSeconds: {type: integer, format: int64, minimum: 0}
+                        x-kubernetes-validations:
+                          - rule: "self.operator == 'Exists' || (has(self.key) && self.key != '')"
+                            message: An empty key requires operator Exists.
+                          - rule: "self.operator != 'Exists' || !has(self.value) || self.value == ''"
+                            message: Operator Exists requires an empty value.
+                          - rule: "!has(self.tolerationSeconds) || (has(self.effect) && self.effect == 'NoExecute')"
+                            message: tolerationSeconds requires effect NoExecute.
+                    podAntiAffinity: &podAntiAffinity
+                      description: Spread this cluster's same-component Pods across distinct hosts. Required leaves excess replicas pending.
+                      type: string
+                      enum: [disabled, preferred, required]
+                      default: disabled
+                      x-kubernetes-validations: [*immutableScheduling]
+                    topologySpreadConstraints: &topologySpreadConstraints
+                      description: Spread matching Pods of this component and cluster across eligible topology domains.
+                      type: array
+                      maxItems: 64
+                      default: []
+                      x-kubernetes-list-type: map
+                      x-kubernetes-list-map-keys: [topologyKey, whenUnsatisfiable]
+                      x-kubernetes-validations: [*immutableScheduling]
+                      items:
+                        type: object
+                        required: [topologyKey]
+                        properties:
+                          topologyKey:
+                            type: string
+                            maxLength: 317
+                            x-kubernetes-validations:
+                              - rule: "!format.qualifiedName().validate(self).hasValue()"
+                                message: Use a valid node label key.
+                          maxSkew: {type: integer, format: int32, minimum: 1, default: 1}
+                          whenUnsatisfiable: {type: string, enum: [DoNotSchedule, ScheduleAnyway], default: ScheduleAnyway}
+                          minDomains: {type: integer, format: int32, minimum: 1}
+                        x-kubernetes-validations:
+                          - rule: "!has(self.minDomains) || self.whenUnsatisfiable == 'DoNotSchedule'"
+                            message: minDomains requires DoNotSchedule.
                     resources: &computeResources
                       description: Per-container CPU and memory. A limit alone also sets the request for that resource.
                       type: object
@@ -149,6 +220,10 @@ spec:
                     - rule: "has(self.disks) == has(oldSelf.disks) && (!has(self.disks) || self.disks == oldSelf.disks)"
                       message: Worker disks are immutable. Create a new cluster to change mounts.
                   properties:
+                    nodeSelector: *nodeSelector
+                    tolerations: *tolerations
+                    podAntiAffinity: *podAntiAffinity
+                    topologySpreadConstraints: *topologySpreadConstraints
                     resources: *computeResources
                     config:
                       description: Native worker TOML settings as nested YAML. Omit secrets.
