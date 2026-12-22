@@ -1,22 +1,23 @@
 """Render the resources for one namespaced RiffleCluster."""
 
-import json
 from collections.abc import Iterator
 from textwrap import dedent
 from typing import Literal
 
+import tomli_w
 from lightkube.models import apps_v1 as apps
 from lightkube.models import core_v1 as core
 from lightkube.models.meta_v1 import LabelSelector, ObjectMeta
 from lightkube.resources.apps_v1 import Deployment, StatefulSet
 from lightkube.resources.core_v1 import ConfigMap, Service
 
-from models import ClusterMetadata, ClusterSpec, EphemeralDisk, WorkerSpec
+from models import ClusterMetadata, ClusterSpec, EphemeralDisk, NativeConfig, WorkerSpec
 
 type ManagedResource = ConfigMap | Service | Deployment | StatefulSet
 type Component = Literal["worker", "coordinator"]
 
 COORDINATOR_PORT = 21000
+COORDINATOR_HTTP_PORT = 20020
 WORKER_PORT = 21100
 HTTP_PORT = 19998
 URPC_PORT = 22200
@@ -34,38 +35,48 @@ def data_paths(worker: WorkerSpec) -> list[str]:
     return [f"/data/riffle-{i}" for i in range(len(worker.disks))]
 
 
+def render_config(defaults: NativeConfig, overrides: NativeConfig) -> str:
+    """Merge nested tables into a fresh template. Scalars and arrays replace defaults."""
+
+    def merge(table: NativeConfig, values: NativeConfig) -> None:
+        for key, value in values.items():
+            existing = table.get(key)
+            if isinstance(existing, dict) and isinstance(value, dict):
+                merge(existing, value)
+            else:
+                table[key] = value
+
+    merge(defaults, overrides)
+    return tomli_w.dumps(defaults)
+
+
 def worker_config(name: str, worker: WorkerSpec) -> str:
-    config = dedent(f"""\
-        store_type = "{worker.storage}"
-        grpc_port = {WORKER_PORT}
-        urpc_port = {URPC_PORT}
-        http_port = {HTTP_PORT}
-        coordinator_quorum = ["{coordinator_endpoint(name)}"]
-        fallback_random_ports_enable = false
-        conf_reload_enable = false
-
-        [urpc_config]
-        get_index_rpc_version = "V2"
-
-        [memory_store]
-        capacity = "{worker.memory_capacity}"
-
-        [runtime_config]
-        read_thread_num = 2
-        localfile_write_thread_num = 2
-        http_thread_num = 1
-        default_thread_num = 2
-        dispatch_thread_num = 1
-    """)
+    config: NativeConfig = {
+        "store_type": worker.storage,
+        "grpc_port": WORKER_PORT,
+        "urpc_port": URPC_PORT,
+        "http_port": HTTP_PORT,
+        "coordinator_quorum": [coordinator_endpoint(name)],
+        "fallback_random_ports_enable": False,
+        "conf_reload_enable": False,
+        "urpc_config": {"get_index_rpc_version": "V2"},
+        "memory_store": {"capacity": worker.memory_capacity},
+        "runtime_config": {
+            "read_thread_num": 2,
+            "localfile_write_thread_num": 2,
+            "http_thread_num": 1,
+            "default_thread_num": 2,
+            "dispatch_thread_num": 1,
+        },
+    }
     if worker.storage == "MEMORY_LOCALFILE":
-        config += f"""
-[localfile_store]
-data_paths = {json.dumps(data_paths(worker))}
-min_number_of_available_disks = 1
-write_concurrency_per_disk = 2
-direct_io_append_enable = false
-"""
-    return config
+        config["localfile_store"] = {
+            "data_paths": [*data_paths(worker)],
+            "min_number_of_available_disks": 1,
+            "write_concurrency_per_disk": 2,
+            "direct_io_append_enable": False,
+        }
+    return render_config(config, worker.config)
 
 
 def labels(name: str, component: str) -> dict[str, str]:
@@ -148,7 +159,7 @@ def mount_worker_storage(pod: core.PodSpec, worker: WorkerSpec) -> None:
 
 def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.PodTemplateSpec:
     is_worker = component == "worker"
-    ports = {"grpc": COORDINATOR_PORT, "http": 20020}
+    ports = {"grpc": COORDINATOR_PORT, "http": COORDINATOR_HTTP_PORT}
     memory_mib = 128
     if is_worker:
         ports = {"grpc": WORKER_PORT, "http": HTTP_PORT, "urpc": URPC_PORT}
@@ -218,7 +229,10 @@ def resources(meta: ClusterMetadata, spec: ClusterSpec) -> Iterator[ManagedResou
     yield ConfigMap(
         metadata=metadata("config"),
         data={
-            "coordinator.toml": f"grpc_port = {COORDINATOR_PORT}\nhttp_port = 20020\n",
+            "coordinator.toml": render_config(
+                {"grpc_port": COORDINATOR_PORT, "http_port": COORDINATOR_HTTP_PORT},
+                spec.coordinator.config,
+            ),
             "worker.toml": worker_config(name, spec.worker),
         },
     )

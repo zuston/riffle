@@ -44,15 +44,110 @@ spec:
                   x-kubernetes-validations:
                     - rule: self == oldSelf
                       message: Image upgrades require a maintenance window.
+                coordinator:
+                  type: object
+                  default: {}
+                  properties:
+                    config:
+                      description: Native coordinator TOML settings as nested YAML. Omit secrets.
+                      type: object
+                      default: {}
+                      x-kubernetes-preserve-unknown-fields: true
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Coordinator config is immutable. Create a new cluster to change it.
+                      # CEL skips explicit null. For each reserved key also reject the
+                      # case where it is present but has no non-null value.
+                      not:
+                        anyOf:
+                          - {required: [grpc_port], properties: {grpc_port: {not: {}}}}
+                          - {required: [http_port], properties: {http_port: {not: {}}}}
+                      properties:
+                        # Reject even explicit defaults. Only operator-owned keys are reserved.
+                        grpc_port: &protectedPort
+                          type: integer
+                          nullable: true
+                          x-kubernetes-validations: &protected
+                            - rule: "false"
+                              message: This field is protected by the operator.
+                        http_port: *protectedPort
                 worker:
                   type: object
                   required: [replicas]
                   x-kubernetes-validations:
+                    - rule: "!has(self.config.localfile_store) || self.storage == 'MEMORY_LOCALFILE'"
+                      message: Worker config.localfile_store requires MEMORY_LOCALFILE storage.
                     - rule: "!has(self.disks) || self.storage == 'MEMORY_LOCALFILE'"
                       message: Worker disks require MEMORY_LOCALFILE storage.
                     - rule: "has(self.disks) == has(oldSelf.disks) && (!has(self.disks) || self.disks == oldSelf.disks)"
                       message: Worker disks are immutable. Create a new cluster to change mounts.
                   properties:
+                    config:
+                      description: Native worker TOML settings as nested YAML. Omit secrets.
+                      type: object
+                      default: {}
+                      x-kubernetes-preserve-unknown-fields: true
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Worker config is immutable. Create a new cluster to change it.
+                      not:
+                        anyOf:
+                          - {required: [grpc_port], properties: {grpc_port: {not: {}}}}
+                          - {required: [http_port], properties: {http_port: {not: {}}}}
+                          - {required: [urpc_port], properties: {urpc_port: {not: {}}}}
+                          - {required: [coordinator_quorum], properties: {coordinator_quorum: {not: {}}}}
+                          - {required: [store_type], properties: {store_type: {not: {}}}}
+                          - {required: [config_path], properties: {config_path: {not: {}}}}
+                          - {required: [fallback_random_ports_enable], properties: {fallback_random_ports_enable: {not: {}}}}
+                          - {required: [conf_reload_enable], properties: {conf_reload_enable: {not: {}}}}
+                          - {required: [memory_store.capacity], properties: {memory_store.capacity: {not: {}}}}
+                          - {required: [localfile_store.data_paths], properties: {localfile_store.data_paths: {not: {}}}}
+                          - {required: [localfile_store.launch_purge_enable], properties: {localfile_store.launch_purge_enable: {not: {}}}}
+                      properties:
+                        grpc_port: *protectedPort
+                        urpc_port: *protectedPort
+                        http_port: *protectedPort
+                        coordinator_quorum: &protectedList
+                          type: array
+                          items: {type: string}
+                          nullable: true
+                          x-kubernetes-validations: *protected
+                        store_type: &protectedString
+                          type: string
+                          nullable: true
+                          x-kubernetes-validations: *protected
+                        config_path: *protectedString
+                        fallback_random_ports_enable: &protectedFlag
+                          type: boolean
+                          nullable: true
+                          x-kubernetes-validations: *protected
+                        conf_reload_enable: *protectedFlag
+                        memory_store:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                          not:
+                            anyOf:
+                              - {required: [capacity], properties: {capacity: {not: {}}}}
+                          properties:
+                            capacity: *protectedString
+                        localfile_store:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                          not:
+                            anyOf:
+                              - {required: [data_paths], properties: {data_paths: {not: {}}}}
+                              - {required: [launch_purge_enable], properties: {launch_purge_enable: {not: {}}}}
+                          properties:
+                            data_paths: *protectedList
+                            launch_purge_enable: *protectedFlag
+                        # Reject dotted spellings too. Use nested YAML for TOML tables.
+                        memory_store.capacity: *protectedString
+                        localfile_store.data_paths: *protectedList
+                        localfile_store.launch_purge_enable: *protectedFlag
+                        runtime_config: &table
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        urpc_config: *table
                     replicas:
                       type: integer
                       minimum: 1

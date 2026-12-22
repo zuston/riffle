@@ -105,7 +105,7 @@ def round_trip(target: str, partition: int, app: str) -> None:
             unregister(server, app)
 
 
-def check(endpoint: str, expected: int) -> None:
+def check(endpoint: str, requested: int, *, expected: int, tag: str = "GRPC") -> None:
     app = f"riffle-smoke-{uuid.uuid4().hex}"
     with grpc.insecure_channel(endpoint) as channel:
         coordinator = CoordinatorServerStub(channel)
@@ -114,11 +114,11 @@ def check(endpoint: str, expected: int) -> None:
             pb.GetShuffleServerRequest(
                 applicationId=app,
                 shuffleId=1,
-                partitionNum=expected * 2,
+                partitionNum=requested * 2,
                 partitionNumPerRange=1,
                 dataReplica=1,
-                assignmentShuffleServerNumber=expected,
-                requireTags=["GRPC"],
+                assignmentShuffleServerNumber=requested,
+                requireTags=[tag],
             ),
         )
     assignments = {
@@ -126,6 +126,7 @@ def check(endpoint: str, expected: int) -> None:
     }
     if len(assignments) != expected:
         raise ValueError(f"Expected {expected} distinct workers, received {assignments}")
+    print(f"Requested {requested} workers with tag {tag}, assigned {len(assignments)}")
     for target, partition in assignments.items():
         round_trip(target, partition, app)
 
@@ -202,5 +203,8 @@ if __name__ == "__main__":
         with grpc.insecure_channel(sys.argv[2]) as channel:
             action = spill if sys.argv[1] == "--spill" else unregister
             action(ShuffleServerStub(channel), sys.argv[3])
+    elif sys.argv[1] == "--config":
+        check(sys.argv[2], 2, expected=1, tag="native-config")
     else:
-        check(sys.argv[1], int(sys.argv[2]))
+        count = int(sys.argv[2])
+        check(sys.argv[1], count, expected=count)
