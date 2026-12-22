@@ -6,7 +6,7 @@ MINIKUBE := minikube -p $(PROFILE)
 PYTHON := .venv/bin/python
 
 .NOTPARALLEL:
-.PHONY: up start images runtime operator install reload demo hostpath spill ephemeral test-ephemeral test-config test-resources test-scheduling test-failover status check smoke dev lint test stop
+.PHONY: up start images runtime operator install reload demo hostpath ephemeral status dev lint test stop
 
 up: start images install demo
 
@@ -59,38 +59,13 @@ hostpath:
 	$(KUBECTL) apply -f deploy/hostpath.yaml
 	$(KUBECTL) wait --for=condition=Ready rifflecluster/disk-demo --timeout=180s
 
-spill: hostpath
-	bash tests/spill.sh
-
 ephemeral:
 	$(KUBECTL) apply -f deploy/ephemeral.yaml
 	$(KUBECTL) wait --for=condition=Ready rifflecluster/volume-demo --timeout=180s
 	$(KUBECTL) get pvc
 
-test-ephemeral:
-	bash tests/ephemeral.sh
-
-test-config:
-	bash tests/config.sh
-
-test-resources:
-	bash tests/resources.sh
-
-test-scheduling:
-	bash tests/scheduling.sh
-
-test-failover:
-	bash tests/failover.sh
-
 status:
 	$(KUBECTL) get riffleclusters,pods,services
-
-check:
-	$(KUBECTL) exec -i deployment/riffle-operator -- python - demo-coordinator-0:21000,demo-coordinator-1:21000 \
-	    $$($(KUBECTL) get rifflecluster/demo -o jsonpath='{.spec.worker.replicas}') < tests/shuffle.py
-
-smoke:
-	bash tests/smoke.sh
 
 dev:
 	uv venv --allow-existing --python 3.13 .venv

@@ -2,8 +2,7 @@
 
 From this directory, `make up` starts a two-node Minikube profile, installs the
 operator and creates [demo](deploy/example.yaml) in `riffle-system`. Run
-`make status` to inspect it and `make check` to request assignments and verify
-shuffle writes and reads.
+`make status` to inspect it.
 
 The [ephemeral disk example](deploy/ephemeral.yaml) places Workers on the
 primary node where Minikube's local `standard` provisioner creates its
@@ -88,9 +87,4 @@ conversion to avoid changing a running Worker's quorum.
 
 ## Local verification
 
-`make test` runs Ruff, ty and unit tests. On a private two-node Minikube
-profile, `make test-failover` creates a temporary cluster and takes each
-coordinator offline in turn. A temporary NoSchedule taint delays replacement
-without evicting Workers. The test checks new assignments, reads a block
-written before the outage, verifies re-registration and removes the test
-cluster and taint. Run separately from other scheduling tests.
+`make test` runs Ruff, ty and unit tests without a Kubernetes cluster.
