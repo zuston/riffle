@@ -140,7 +140,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          file: ${{ matrix.image == 'riffle' && 'riffle-operator/Dockerfile.riffle' || 'riffle-operator/Dockerfile' }}
+          file: ${{ matrix.image == 'riffle' && 'riffle-kubernetes-operator/Dockerfile.riffle' || 'riffle-kubernetes-operator/Dockerfile' }}
           build-contexts: ${{ matrix.image == 'riffle' && format('binaries={0}/binaries', runner.temp) || '' }}
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true

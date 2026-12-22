@@ -42,7 +42,7 @@ jobs:
         with:
           version: "0.13.6"
       - name: Check operator formatting, lint, types and tests
-        run: make -C riffle-operator test
+        run: make -C riffle-kubernetes-operator test
 
   code-style-check:
     runs-on: ubuntu-latest
