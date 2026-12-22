@@ -38,14 +38,23 @@ riffle_kubectl scale "rifflecluster/$name" --replicas=2
 wait_ready 2
 test "$first_uid" = "$(riffle_kubectl get pod "$name-worker-0" -o jsonpath='{.metadata.uid}')"
 
-riffle_kubectl patch rifflecluster "$name" --type=merge -p '{"spec":{"worker":{"replicas":1}}}'
-wait_ready 1
-riffle_kubectl wait --for=delete "pod/$name-worker-1" --timeout=60s
-test "$first_uid" = "$(riffle_kubectl get pod "$name-worker-0" -o jsonpath='{.metadata.uid}')"
+# Both the scale subresource and direct edits must reject shrink requests.
+if result=$(riffle_kubectl scale "rifflecluster/$name" --replicas=1 --dry-run=server 2>&1); then
+    echo 'Scale-down unexpectedly passed scale validation' >&2
+    exit 1
+fi
+echo "$result" | grep -F 'Scale-down is disabled'
+
+if result=$(riffle_kubectl patch rifflecluster "$name" --dry-run=server --type=merge \
+        -p '{"spec":{"worker":{"replicas":1}}}' 2>&1); then
+    echo 'Scale-down unexpectedly passed validation' >&2
+    exit 1
+fi
+echo "$result" | grep -F 'Scale-down is disabled'
 
 riffle_kubectl delete configmap "$name-config"
 riffle_kubectl wait --for=create "configmap/$name-config" --timeout=60s
-riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator:21000" 1 < tests/shuffle.py
+riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator:21000" 2 < tests/shuffle.py
 cleanup
 trap - EXIT
 riffle_kubectl wait --for=delete "statefulset/$name-worker" "deployment/$name-coordinator" \

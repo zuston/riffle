@@ -13,10 +13,10 @@ from controller import (
     Blocked,
     Observation,
     ensure,
-    owned_workers,
     reconcile_spec,
     status_for,
     sync_cluster,
+    worker_counts,
 )
 from models import ClusterMetadata, ClusterSpec, EphemeralDisk, HostPathDisk
 from resources import resources, worker_config
@@ -155,7 +155,7 @@ class RenderTests(unittest.TestCase):
 
     def test_counts_only_current_owned_pods_and_matching_registrations(self) -> None:
         def pod(uid: str, ip: str, deleted: bool = False) -> Pod:
-            metadata: dict[str, object] = {"ownerReferences": [owner(uid)], "name": ip, "uid": ip}
+            metadata: dict[str, object] = {"ownerReferences": [owner(uid)]}
             if deleted:
                 metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z"
             return Pod.from_dict(
@@ -173,15 +173,16 @@ class RenderTests(unittest.TestCase):
             pod("a", "10.0.0.2"),
             pod("b", "10.0.0.3"),
             pod("a", "10.0.0.4", deleted=True),
+            Pod.from_dict(
+                {"metadata": {"ownerReferences": [owner("a")]}, "status": {"phase": "Pending"}}
+            ),
         ]
         registered = {f"10.0.0.{i}-21100-22200" for i in [1, 3, 4, 5]}
-        workers = owned_workers(pods, "a")
-        self.assertEqual(sum(w.ready for w in workers.values()), 2)
-        self.assertEqual(len(registered & {w.server_id for w in workers.values()}), 1)
+        self.assertEqual(worker_counts(pods, "a", registered), (3, 2, 1))
 
     def test_ready_condition_is_stable(self) -> None:
         meta, _ = cluster()
-        observation = Observation("WorkersRegistered", "ok", 2, 2)
+        observation = Observation("WorkersRegistered", "ok", 2, 2, replicas=2)
         status = status_for(meta, observation, None)
         status["conditions"][0]["lastTransitionTime"] = "2026-01-01T00:00:00Z"
         self.assertEqual(status_for(meta, observation, status), status)
@@ -215,9 +216,9 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         live.metadata = ObjectMeta.from_dict({"ownerReferences": [owner("test-uid")]})
         client = AsyncMock()
         client.get.return_value = live
-        await ensure(client, meta, manifest)
-        client.apply.assert_awaited_once()
-        self.assertEqual(client.apply.await_args.args[0].spec.replicas, 3)
+        with self.assertRaisesRegex(Blocked, "shrink"):
+            await ensure(client, meta, manifest)
+        client.apply.assert_not_awaited()
 
     async def test_invalid_spec_is_blocked_before_any_child_writes(self) -> None:
         meta, _ = cluster()
