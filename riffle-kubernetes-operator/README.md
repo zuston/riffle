@@ -19,12 +19,23 @@ Pending. For single-host development set `spec.coordinator.replicas: 1` when
 creating the cluster. Coordinator count and placement are immutable.
 
 The StatefulSet creates both coordinators in parallel. Each ordinal has a
-dedicated ClusterIP Service. Workers receive both addresses automatically in
-`coordinator_quorum`. Use every entry in `status.coordinatorEndpoints` for
-in-cluster clients. For example, a Spark job using the RSS plugin can use
+dedicated ClusterIP Service for clients. Use every entry in
+`status.coordinatorEndpoints` for in-cluster clients. For example, a Spark job
+using the RSS plugin can use
 
 ```sh
 --conf 'spark.rss.coordinator.quorum=demo-coordinator-0.riffle-system:21000,demo-coordinator-1.riffle-system:21000'
+```
+
+Workers use the fixed per-Pod DNS records on the headless Service to avoid
+reconnecting through a Service that still routes to a terminating Pod. The
+operator writes both addresses into the Worker TOML automatically.
+
+```toml
+coordinator_quorum = [
+    "demo-coordinator-0.demo-coordinator:21000",
+    "demo-coordinator-1.demo-coordinator:21000",
+]
 ```
 
 The legacy `status.coordinatorEndpoint` is the shared headless Service. It
@@ -47,9 +58,12 @@ There is no leader election or replication of previous assignments.
 
 New Worker Pods wait for all coordinators because the server retains only
 connections established at startup. Existing Workers reconnect on subsequent
-heartbeats. The coordinator pre-stop delay reduces stale reconnects during
-Pod deletion. A network failure that silently drops packets can still stall
-the server's sequential heartbeat loop until TCP times out.
+heartbeats. A returning coordinator may briefly assign fewer Workers while
+registrations are still arriving. Check `status.availableCoordinators` for
+full registration on both peers. An eight-second pre-stop delay allows Pod
+DNS records to expire during normal deletion. A network failure that silently
+drops packets can still stall the server's sequential heartbeat loop until
+TCP times out.
 
 To migrate an older Deployment-based cluster, create a new RiffleCluster
 under a different name, verify both endpoints and direct new jobs to them.

@@ -41,6 +41,13 @@ def coordinator_endpoints(meta: ClusterMetadata, replicas: int) -> list[str]:
     ]
 
 
+def coordinator_pod_hosts(name: str, replicas: int) -> list[str]:
+    # Use the StatefulSet's governing headless Service for sequential Worker
+    # heartbeats. Only Ready Pods appear in DNS. A Service VIP can still route
+    # a reconnect to its last terminating backend, blocking the other peer.
+    return [f"{host}.{name}-coordinator" for host in coordinator_hosts(name, replicas)]
+
+
 def data_paths(worker: WorkerSpec) -> list[str]:
     if worker.storage == "MEMORY":
         return []
@@ -71,7 +78,10 @@ def worker_config(meta: ClusterMetadata, spec: ClusterSpec) -> str:
         "grpc_port": WORKER_PORT,
         "urpc_port": URPC_PORT,
         "http_port": HTTP_PORT,
-        "coordinator_quorum": [*coordinator_endpoints(meta, spec.coordinator.replicas)],
+        "coordinator_quorum": [
+            f"{host}:{COORDINATOR_PORT}"
+            for host in coordinator_pod_hosts(meta.name, spec.coordinator.replicas)
+        ],
         "fallback_random_ports_enable": False,
         "conf_reload_enable": False,
         "urpc_config": {"get_index_rpc_version": "V2"},
@@ -236,11 +246,9 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
         resources=core.ResourceRequirements(requests=requests, limits=compute.limits or None),
     )
     if not is_worker:
-        # Let kube-proxy remove the terminating endpoint while established
-        # heartbeat connections still work. Otherwise a reconnect to the old
-        # Pod during deletion can block the server's sequential heartbeat loop.
+        # Allow stale Pod DNS records to expire before closing live channels.
         container.lifecycle = core.Lifecycle(
-            preStop=core.LifecycleHandler(sleep=core.SleepAction(seconds=5))
+            preStop=core.LifecycleHandler(sleep=core.SleepAction(seconds=8))
         )
     pod = core.PodSpec(
         automountServiceAccountToken=False,
@@ -284,7 +292,7 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
                         done
                     """),
                     str(COORDINATOR_PORT),
-                    *coordinator_hosts(name, spec.coordinator.replicas),
+                    *coordinator_pod_hosts(name, spec.coordinator.replicas),
                 ],
             )
         ]
