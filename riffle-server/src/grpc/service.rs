@@ -36,11 +36,10 @@ use crate::grpc::protobuf::uniffle::{
     GetMemoryShuffleDataRequest, GetMemoryShuffleDataResponse, GetShuffleResultForMultiPartRequest,
     GetShuffleResultForMultiPartResponse, GetShuffleResultRequest, GetShuffleResultResponse,
     ReportShuffleResultRequest, ReportShuffleResultResponse, RequireBufferRequest,
-    RequireBufferResponse, SendShuffleDataRequest, SendShuffleDataResponse, SetWorkerDrainRequest,
-    SetWorkerDrainResponse, ShuffleCommitRequest, ShuffleCommitResponse, ShuffleData,
-    ShuffleRegisterRequest, ShuffleRegisterResponse, ShuffleUnregisterByAppIdRequest,
-    ShuffleUnregisterByAppIdResponse, ShuffleUnregisterRequest, ShuffleUnregisterResponse,
-    TaskAttemptIdToRecords,
+    RequireBufferResponse, SendShuffleDataRequest, SendShuffleDataResponse, ShuffleCommitRequest,
+    ShuffleCommitResponse, ShuffleData, ShuffleRegisterRequest, ShuffleRegisterResponse,
+    ShuffleUnregisterByAppIdRequest, ShuffleUnregisterByAppIdResponse, ShuffleUnregisterRequest,
+    ShuffleUnregisterResponse, TaskAttemptIdToRecords,
 };
 use crate::id_layout::to_layout;
 use crate::metric::{
@@ -212,22 +211,6 @@ impl DefaultShuffleServer {
 
 #[tonic::async_trait]
 impl ShuffleServerInternal for DefaultShuffleServer {
-    async fn set_worker_drain(
-        &self,
-        request: Request<SetWorkerDrainRequest>,
-    ) -> Result<Response<SetWorkerDrainResponse>, Status> {
-        let req = request.into_inner();
-        if req.pod_uid.is_empty()
-            || std::env::var("RIFFLE_POD_UID").ok().as_ref() != Some(&req.pod_uid)
-        {
-            return Err(Status::failed_precondition("Worker Pod UID does not match"));
-        }
-        let count = self.server_state_manager.set_operator_drain(req.draining);
-        Ok(Response::new(SetWorkerDrainResponse {
-            active_applications: count as u64,
-        }))
-    }
-
     async fn decommission(
         &self,
         request: Request<DecommissionRequest>,
@@ -273,16 +256,11 @@ impl ShuffleServer for DefaultShuffleServer {
             rss_config,
         );
 
-        let Some(registration) = self.server_state_manager.admit_registration(|| {
-            self.app_manager_ref
-                .register(inner.app_id.clone(), inner.shuffle_id, app_config_option)
-        }) else {
-            return Ok(Response::new(ShuffleRegisterResponse {
-                status: StatusCode::ACCESS_DENIED.into(),
-                ret_msg: "Worker is draining, request a new assignment".into(),
-            }));
-        };
-        let status = match registration {
+        let status = match self.app_manager_ref.register(
+            inner.app_id.clone(),
+            inner.shuffle_id,
+            app_config_option,
+        ) {
             Err(e) => {
                 error!(
                     "Errors on registering for app:{:?}, shuffle:{:?}. error:{:#?}",

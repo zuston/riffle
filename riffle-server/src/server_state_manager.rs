@@ -48,9 +48,6 @@ pub enum TransitionReason {
 #[derive(Clone)]
 pub struct ServerStateManager {
     state: Arc<RwLock<ServerState>>,
-    // Kubernetes controls the Pod lifetime. Keep this fence independent of the
-    // legacy administrative decommission timer, which can terminate a process.
-    operator_drain: Arc<RwLock<bool>>,
     state_time: Arc<AtomicU64>,
     app_manager_ref: AppManagerRef,
 
@@ -68,7 +65,6 @@ impl ServerStateManager {
         };
         ServerStateManager {
             state: Arc::new(RwLock::new(initial_status)),
-            operator_drain: Arc::default(),
             state_time: Arc::new(AtomicU64::new(util::now_timestamp_as_sec())),
             app_manager_ref: app_manager.clone(),
             kill_interval: Arc::new(AtomicU64::new(INTERVAL)),
@@ -141,27 +137,8 @@ impl ServerStateManager {
         self.state.read().clone()
     }
 
-    // Hold the shared lock through insertion into AppManager. A zero count
-    // observed by the writer cannot race an already admitted registration.
-    pub(crate) fn admit_registration<T>(&self, register: impl FnOnce() -> T) -> Option<T> {
-        let draining = self.operator_drain.read();
-        if *draining {
-            return None;
-        }
-        Some(register())
-    }
-
-    pub(crate) fn set_operator_drain(&self, enabled: bool) -> usize {
-        let mut draining = self.operator_drain.write();
-        *draining = enabled;
-        self.app_manager_ref.get_app_count()
-    }
-
     /// This method will be invoked periodically by heartbeat task
     pub fn get_server_status(&self) -> ServerStatus {
-        if *self.operator_drain.read() {
-            return ServerStatus::Decommissioning;
-        }
         let internal_state = self.get_state();
 
         // Due to the bug of uniffle coordinator, the decommissioning status is not valid.
@@ -225,29 +202,6 @@ mod tests {
     fn test_macro() -> Result<()> {
         let status = ServerState::CANCEL_DECOMMISSION;
         assert_eq!("CANCEL_DECOMMISSION", status.to_string());
-        Ok(())
-    }
-
-    #[test]
-    fn test_operator_drain() -> Result<()> {
-        let runtime = RuntimeManager::default();
-        let config = mock_config();
-        let reconf = ReconfigurableConfManager::new(&config, None)?;
-        let storage = StorageService::init(&runtime, &config, &reconf)?;
-        let apps = AppManager::get_ref(runtime.clone(), config.clone(), &storage, &reconf);
-        let manager = ServerStateManager::new(&apps, &config);
-        manager
-            .admit_registration(|| apps.register("running".into(), 1, Default::default()))
-            .unwrap()?;
-        assert_eq!(manager.set_operator_drain(true), 1);
-        assert_eq!(manager.get_server_status(), ServerStatus::Decommissioning);
-        assert!(manager
-            .admit_registration(|| panic!("late registration"))
-            .is_none());
-        assert_eq!(manager.set_operator_drain(true), 1);
-        assert_eq!(manager.set_operator_drain(false), 1);
-        assert_eq!(manager.get_server_status(), ServerStatus::Active);
-        assert_eq!(manager.admit_registration(|| 42), Some(42));
         Ok(())
     }
 
