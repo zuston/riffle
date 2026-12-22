@@ -161,23 +161,60 @@ class WorkerSpec(ComponentSpec):
     )
 
     replicas: int = Field(ge=1, le=1000)
-    memory_capacity: str = Field(
-        default="128M", alias="memoryCapacity", pattern=r"^[1-9][0-9]{0,4}[MG]$"
+    memory_capacity: str | None = Field(
+        default=None, alias="memoryCapacity", pattern=r"^[1-9][0-9]{0,4}[MG]$"
+    )
+    memory_capacity_ratio: FiniteFloat | None = Field(
+        default=None, alias="memoryCapacityRatio", gt=0, lt=1
     )
     storage: Literal["MEMORY", "MEMORY_LOCALFILE"] = "MEMORY_LOCALFILE"
     disks: list[Disk] | None = Field(default=None, min_length=1, max_length=32)
 
+    @property
+    def default_memory_request(self) -> str:
+        if self.memory_capacity is None:
+            return "256Mi"
+        # Keep the original Pod sizing for existing fixed-capacity clusters.
+        capacity = self.memory_capacity
+        pool_mib = int(capacity[:-1]) * (1024 if capacity.endswith("G") else 1)
+        return f"{pool_mib + 128}Mi"
+
+    @property
+    def store_capacity(self) -> str:
+        """Riffle accepts a string of exact bytes as well as legacy M/G settings."""
+        if self.memory_capacity is not None:
+            return self.memory_capacity
+        budget = (
+            self.resources.limits.get("memory")
+            or self.resources.requests.get("memory")
+            or self.default_memory_request
+        )
+        total = quantity_value(budget)
+        if total > 2**63 - 1:
+            raise ValueError("Worker memory exceeds the signed 64-bit byte range")
+        ratio = (
+            Decimal(str(self.memory_capacity_ratio))
+            if self.memory_capacity_ratio is not None
+            else Decimal("0.7")
+        )
+        return str(int(total * ratio))
+
     @model_validator(mode="after")
     def check_memory(self) -> Self:
-        # Riffle parses M and G as decimal units. Compare them with Mi/Gi in bytes.
-        capacity = quantity_value(self.memory_capacity)
+        if self.memory_capacity is not None and self.memory_capacity_ratio is not None:
+            raise ValueError("memoryCapacity and memoryCapacityRatio are mutually exclusive")
+        capacity = quantity_value(self.store_capacity)
+        if capacity < 1:
+            raise ValueError("memoryCapacityRatio must allocate at least one byte")
         for section, amounts in (
             ("requests", self.resources.requests),
             ("limits", self.resources.limits),
         ):
             memory = amounts.get("memory")
             if memory is not None and quantity_value(memory) <= capacity:
-                raise ValueError(f"resources.{section}.memory must exceed memoryCapacity")
+                raise ValueError(
+                    f"resources.{section}.memory must exceed memoryCapacity ({self.store_capacity})"
+                )
         return self
 
     @model_validator(mode="after")

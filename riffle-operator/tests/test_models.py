@@ -14,7 +14,10 @@ class ModelTests(unittest.TestCase):
         worker = root["properties"]["spec"]["properties"]["worker"]["properties"]
         defaults = WorkerSpec(replicas=1)
         self.assertEqual(defaults.storage, worker["storage"]["default"])
-        self.assertEqual(defaults.memory_capacity, worker["memoryCapacity"]["default"])
+        self.assertNotIn("default", worker["memoryCapacity"])
+        self.assertIsNone(defaults.memory_capacity)
+        self.assertEqual(defaults.default_memory_request, "256Mi")
+        self.assertEqual(defaults.store_capacity, str(256 * 1024**2 * 7 // 10))
         self.assertIsNone(defaults.disks)
         for key, offset in (("minimum", -1), ("maximum", 1)):
             bound = worker["replicas"][key]
@@ -98,6 +101,40 @@ class ModelTests(unittest.TestCase):
                 CoordinatorSpec.model_validate(
                     {"resources": {"requests": {key: request}, "limits": {key: limit}}}
                 )
+
+    def test_worker_capacity_uses_limit_then_request(self) -> None:
+        for resources, ratio, expected in (
+            ({"limits": {"memory": "1Gi"}}, None, 751_619_276),
+            ({"requests": {"memory": "512Mi"}}, 0.6, 322_122_547),
+            ({"requests": {"memory": "800M"}, "limits": {"memory": "1G"}}, None, 700_000_000),
+            ({"requests": {"memory": "512Mi"}, "limits": {"memory": "1Gi"}}, 0.4, 429_496_729),
+            ({"limits": {"memory": "1.5Gi"}}, 0.29, 467_077_693),
+            ({"requests": {"memory": 1_000_000_000}}, 0.29, 290_000_000),
+            ({}, 0.5, 134_217_728),
+        ):
+            with self.subTest(resources=resources, ratio=ratio):
+                spec: dict[str, object] = {"replicas": 1, "resources": resources}
+                if ratio is not None:
+                    spec["memoryCapacityRatio"] = ratio
+                self.assertEqual(WorkerSpec.model_validate(spec).store_capacity, str(expected))
+
+    def test_invalid_capacity_ratio(self) -> None:
+        for ratio in (0, 1, -0.1, 70, "0.7", True, float("nan"), float("inf")):
+            with self.subTest(ratio=ratio), self.assertRaises(ValidationError):
+                WorkerSpec.model_validate({"replicas": 1, "memoryCapacityRatio": ratio})
+        with self.assertRaisesRegex(ValidationError, "mutually exclusive"):
+            WorkerSpec.model_validate(
+                {"replicas": 1, "memoryCapacity": "128M", "memoryCapacityRatio": 0.7}
+            )
+        with self.assertRaisesRegex(ValidationError, "at least one byte"):
+            WorkerSpec.model_validate({"replicas": 1, "memoryCapacityRatio": 1e-12})
+        with self.assertRaisesRegex(ValidationError, "requests.memory must exceed"):
+            WorkerSpec.model_validate(
+                {
+                    "replicas": 1,
+                    "resources": {"limits": {"memory": "1Gi"}, "requests": {"memory": "512Mi"}},
+                }
+            )
 
     def test_worker_memory_must_leave_room_for_the_process(self) -> None:
         for section in ("requests", "limits"):

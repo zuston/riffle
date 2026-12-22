@@ -110,13 +110,17 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(
                 pod["containers"][0]["resources"], {"requests": {"cpu": "100m", "memory": memory}}
             )
-        spec.worker.memory_capacity = "8G"
+        spec = ClusterSpec.model_validate(
+            {"image": "test", "worker": {"replicas": 1, "memoryCapacity": "8G"}}
+        )
         pod = pod_template("demo", spec, "worker").to_dict()["spec"]
         self.assertEqual(pod["containers"][0]["resources"]["requests"]["memory"], "8320Mi")
 
     def test_independent_resources_and_no_toml_leak(self) -> None:
         meta, spec = cluster("resources")
         rendered = [obj.to_dict() for obj in resources(meta, spec)]
+        worker_config = tomllib.loads(rendered[0]["data"]["worker.toml"])
+        self.assertEqual(worker_config["memory_store"]["capacity"], "751619276")
         for config in rendered[0]["data"].values():
             self.assertNotIn("resources", tomllib.loads(config))
         coordinator, worker = [
@@ -132,7 +136,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(
             worker,
             {
-                "requests": {"cpu": "500m", "memory": "512Mi"},
+                "requests": {"cpu": "500m", "memory": "768Mi"},
                 "limits": {"memory": "1Gi"},
             },
         )
@@ -341,7 +345,11 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         client = AsyncMock()
         raw = {
             "image": "test",
-            "worker": {"replicas": 1, "resources": {"limits": {"memory": "128M"}}},
+            "worker": {
+                "replicas": 1,
+                "memoryCapacity": "128M",
+                "resources": {"limits": {"memory": "128M"}},
+            },
         }
         result = await reconcile_spec(client, meta, raw, logging.getLogger("test"))
         self.assertEqual(result.reason, "Blocked")

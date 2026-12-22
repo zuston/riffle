@@ -6,5 +6,5 @@ spec:
   image: riffle-dev:local
   worker:
     replicas: 2
-    memoryCapacity: 128M
+    memoryCapacityRatio: 0.7
     storage: MEMORY_LOCALFILE

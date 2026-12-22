@@ -16,12 +16,13 @@ spec:
         memory: 512Mi
   worker:
     replicas: 1
-    # The Riffle data pool is part of the container's total memory.
-    memoryCapacity: 128M
+    # By default the shuffle pool uses 70% of limits.memory, falling back to
+    # requests.memory when there is no limit. Uncomment to override the ratio.
+    # memoryCapacityRatio: 0.6
     resources:
       requests:
         cpu: 500m
-        memory: 512Mi
+        memory: 768Mi
       limits:
         # No CPU limit. Allow the worker to use available CPU.
         memory: 1Gi

@@ -60,7 +60,7 @@ def worker_config(name: str, worker: WorkerSpec) -> str:
         "fallback_random_ports_enable": False,
         "conf_reload_enable": False,
         "urpc_config": {"get_index_rpc_version": "V2"},
-        "memory_store": {"capacity": worker.memory_capacity},
+        "memory_store": {"capacity": worker.store_capacity},
         "runtime_config": {
             "read_thread_num": 2,
             "localfile_write_thread_num": 2,
@@ -160,15 +160,14 @@ def mount_worker_storage(pod: core.PodSpec, worker: WorkerSpec) -> None:
 def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.PodTemplateSpec:
     is_worker = component == "worker"
     ports = {"grpc": COORDINATOR_PORT, "http": COORDINATOR_HTTP_PORT}
-    memory_mib = 128
+    default_memory = "128Mi"
     if is_worker:
         ports = {"grpc": WORKER_PORT, "http": HTTP_PORT, "urpc": URPC_PORT}
-        capacity = spec.worker.memory_capacity
-        memory_mib += int(capacity[:-1]) * (1024 if capacity.endswith("G") else 1)
+        default_memory = spec.worker.default_memory_request
 
     compute = spec.worker.resources if is_worker else spec.coordinator.resources
     # Mirror Kubernetes per resource: a limit implies a matching request unless specified.
-    requests = {"cpu": "100m", "memory": f"{memory_mib}Mi", **compute.limits, **compute.requests}
+    requests = {"cpu": "100m", "memory": default_memory, **compute.limits, **compute.requests}
     container = core.Container(
         name=component,
         image=spec.image,

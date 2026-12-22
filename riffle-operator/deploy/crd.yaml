@@ -114,12 +114,30 @@ spec:
                   type: object
                   required: [replicas]
                   x-kubernetes-validations:
+                    - rule: "!(has(self.memoryCapacity) && has(self.memoryCapacityRatio))"
+                      message: memoryCapacity and memoryCapacityRatio are mutually exclusive.
                     - rule: >-
+                        has(self.memoryCapacity) == has(oldSelf.memoryCapacity) &&
+                        has(self.memoryCapacityRatio) == has(oldSelf.memoryCapacityRatio)
+                      message: Worker memory settings are immutable.
+                    - rule: >-
+                        has(self.memoryCapacity) ||
+                        !has(self.resources.requests.memory) || !has(self.resources.limits.memory) ||
+                        !isQuantity(string(self.resources.requests.memory)) ||
+                        !isQuantity(string(self.resources.limits.memory)) ||
+                        quantity(string(self.resources.requests.memory)).asApproximateFloat() >
+                        quantity(string(self.resources.limits.memory)).asApproximateFloat() *
+                        (has(self.memoryCapacityRatio) ? self.memoryCapacityRatio : 0.7)
+                      fieldPath: .resources.requests.memory
+                      message: Worker memory request must exceed the pool calculated from limits.memory and memoryCapacityRatio.
+                    - rule: >-
+                        !has(self.memoryCapacity) ||
                         !has(self.resources.requests.memory) || !isQuantity(string(self.resources.requests.memory)) ||
                         quantity(string(self.resources.requests.memory)).isGreaterThan(quantity(self.memoryCapacity))
                       fieldPath: .resources.requests.memory
                       message: Worker resources.requests.memory must exceed memoryCapacity.
                     - rule: >-
+                        !has(self.memoryCapacity) ||
                         !has(self.resources.limits.memory) || !isQuantity(string(self.resources.limits.memory)) ||
                         quantity(string(self.resources.limits.memory)).isGreaterThan(quantity(self.memoryCapacity))
                       fieldPath: .resources.limits.memory
@@ -205,9 +223,19 @@ spec:
                       x-kubernetes-validations:
                         - rule: self >= oldSelf
                           message: Scale-down is disabled until Riffle supports safe draining.
+                    memoryCapacityRatio:
+                      description: Fraction of the per-worker memory limit used for shuffle storage. Defaults to 0.7. Without a limit, uses the request (default 256Mi).
+                      type: number
+                      minimum: 0
+                      exclusiveMinimum: true
+                      maximum: 1
+                      exclusiveMaximum: true
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Worker memoryCapacityRatio is immutable.
                     memoryCapacity:
+                      description: Fixed Riffle storage capacity instead of ratio sizing. Omit to enable memoryCapacityRatio.
                       type: string
-                      default: 128M
                       pattern: '^[1-9][0-9]{0,4}[MG]$'
                       x-kubernetes-validations:
                         - rule: self == oldSelf
