@@ -6,6 +6,10 @@ spec:
   image: riffle-dev:local
   worker:
     replicas: 2
+    # Minikube's standard hostPath provisioner creates writable directories
+    # on the primary node only. Remove this selector for a CSI StorageClass.
+    nodeSelector:
+      minikube.k8s.io/primary: "true"
     memoryCapacity: 8M
     storage: MEMORY_LOCALFILE
     disks:

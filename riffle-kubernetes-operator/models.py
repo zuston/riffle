@@ -210,7 +210,16 @@ class ComponentSpec(SpecModel):
 
 
 class CoordinatorSpec(ComponentSpec):
-    """The coordinator reserves only its service ports."""
+    replicas: int = Field(default=2, ge=1, le=2)
+    pod_anti_affinity: Literal["disabled", "preferred", "required"] = Field(
+        default="required", alias="podAntiAffinity"
+    )
+
+    @model_validator(mode="after")
+    def check_placement(self) -> Self:
+        if self.replicas > 1 and self.pod_anti_affinity != "required":
+            raise ValueError("Two coordinators require podAntiAffinity: required")
+        return self
 
 
 class WorkerSpec(ComponentSpec):
@@ -316,8 +325,10 @@ class ReadyCondition(TypedDict):
 
 class ClusterStatus(TypedDict):
     observedGeneration: int
-    phase: Literal["Ready", "Pending", "Blocked"]
+    phase: Literal["Ready", "Degraded", "Pending", "Blocked"]
     coordinatorEndpoint: str
+    coordinatorEndpoints: list[str]
+    availableCoordinators: int
     replicas: int
     readyReplicas: int
     registeredReplicas: int

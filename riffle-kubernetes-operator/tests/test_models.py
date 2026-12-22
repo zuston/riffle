@@ -8,6 +8,19 @@ from models import ClusterSpec, CoordinatorSpec, EphemeralDisk, WorkerSpec
 
 
 class ModelTests(unittest.TestCase):
+    def test_coordinator_defaults_and_placement(self) -> None:
+        crd = yaml.safe_load(Path("deploy/crd.yaml").read_text())
+        root = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
+        fields = root["properties"]["spec"]["properties"]["coordinator"]["properties"]
+        self.assertEqual(CoordinatorSpec().replicas, fields["replicas"]["default"])
+        self.assertEqual(CoordinatorSpec().pod_anti_affinity, fields["podAntiAffinity"]["default"])
+        for replicas in (0, 3, "2", True):
+            with self.subTest(replicas=replicas), self.assertRaises(ValidationError):
+                CoordinatorSpec.model_validate({"replicas": replicas})
+        for placement in ("preferred", "disabled"):
+            with self.assertRaisesRegex(ValidationError, "podAntiAffinity"):
+                CoordinatorSpec.model_validate({"podAntiAffinity": placement})
+
     def test_worker_defaults_and_bounds_match_crd(self) -> None:
         crd = yaml.safe_load(Path("deploy/crd.yaml").read_text())
         root = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]

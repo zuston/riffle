@@ -86,6 +86,6 @@ for pod in pods:
         print("Effective shuffle pool in bytes", capacity)
         assert capacity == 1024**3 * 7 // 10
     components.append(component)
-assert sorted(components) == ["coordinator", "worker", "worker"]
+assert sorted(components) == ["coordinator", "coordinator", "worker", "worker"]
 '
-riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator:21000" 2 < tests/shuffle.py
+riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator-0:21000,$name-coordinator-1:21000" 2 < tests/shuffle.py

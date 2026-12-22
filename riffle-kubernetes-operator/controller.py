@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -20,10 +20,11 @@ from pydantic import ValidationError
 
 from models import ClusterMetadata, ClusterSpec, ClusterStatus, HostPathDisk
 from resources import (
+    COORDINATOR_PORT,
     URPC_PORT,
     WORKER_PORT,
     ManagedResource,
-    coordinator_endpoint,
+    coordinator_endpoints,
     labels,
     resources,
 )
@@ -64,7 +65,7 @@ async def get_or_none[T: NamespacedResource](
         return None
 
 
-def owned_by(obj: ManagedResource | Pod, uid: str) -> bool:
+def owned_by(obj: ManagedResource | Deployment | Pod, uid: str) -> bool:
     if not obj.metadata:
         return False
     return any(ref.controller and ref.uid == uid for ref in obj.metadata.ownerReferences or [])
@@ -113,7 +114,7 @@ async def registered_servers(endpoint: str) -> tuple[set[str], bool]:
         return {server.id for server in servers.servers}, service.available
 
 
-def worker_counts(pods: list[Pod], owner_uid: str, registered: set[str]) -> tuple[int, int, int]:
+def worker_inventory(pods: list[Pod], owner_uid: str) -> tuple[int, int, set[str]]:
     replicas = ready = 0
     worker_ids: set[str] = set()
     for pod in pods:
@@ -127,7 +128,7 @@ def worker_counts(pods: list[Pod], owner_uid: str, registered: set[str]) -> tupl
         if pod.status.podIP:
             # Keep in sync with riffle-server/src/util.rs::generate_worker_uid.
             worker_ids.add(f"{pod.status.podIP}-{WORKER_PORT}-{URPC_PORT}")
-    return replicas, ready, len(worker_ids & registered)
+    return replicas, ready, worker_ids
 
 
 def scheduling_failure(pod: Pod) -> str | None:
@@ -143,20 +144,26 @@ def scheduling_failure(pod: Pod) -> str | None:
     return None
 
 
+type Reason = Literal[
+    "StartingCoordinator",
+    "CoordinatorUnavailable",
+    "CoordinatorDegraded",
+    "WorkersRegistered",
+    "WaitingForWorkers",
+    "Unschedulable",
+    "Blocked",
+]
+
+
 @dataclass(frozen=True)
 class Observation:
-    reason: Literal[
-        "StartingCoordinator",
-        "CoordinatorUnavailable",
-        "WorkersRegistered",
-        "WaitingForWorkers",
-        "Unschedulable",
-        "Blocked",
-    ]
+    reason: Reason
     message: str
     ready: int = 0
     registered: int = 0
     replicas: int = 0
+    endpoints: list[str] = field(default_factory=list)
+    available: int = 0
 
 
 def status_for(
@@ -164,15 +171,22 @@ def status_for(
 ) -> ClusterStatus:
     conditions = previous.get("conditions", []) if previous else []
     old = next((c for c in conditions if c["type"] == "Ready"), None)
-    success = result.reason == "WorkersRegistered"
-    value = "True" if success else "False"
+    if result.reason == "CoordinatorDegraded":
+        phase = "Degraded"
+    elif result.reason == "WorkersRegistered":
+        phase = "Ready"
+    else:
+        phase = "Blocked" if result.reason == "Blocked" else "Pending"
+    value = "True" if phase in ("Ready", "Degraded") else "False"
     transition = datetime.now(UTC).isoformat(timespec="seconds")
     if old and old["status"] == value:
         transition = old["lastTransitionTime"]
     return {
         "observedGeneration": meta.generation,
-        "phase": "Ready" if success else ("Blocked" if result.reason == "Blocked" else "Pending"),
-        "coordinatorEndpoint": coordinator_endpoint(meta.name),
+        "phase": phase,
+        "coordinatorEndpoint": f"{meta.name}-coordinator:{COORDINATOR_PORT}",
+        "coordinatorEndpoints": result.endpoints,
+        "availableCoordinators": result.available,
         "replicas": result.replicas,
         "readyReplicas": result.ready,
         "registeredReplicas": result.registered,
@@ -198,18 +212,36 @@ async def sync_cluster(
     for disk in spec.worker.disks or []:
         if isinstance(disk, HostPathDisk) and disk.path not in allowed_paths:
             raise Blocked(f"Directory {disk.path} is not in the operator's RIFFLE_HOST_PATHS")
+    # A legacy Deployment has an overlapping selector and a non-headless
+    # Service. Never silently replace its quorum under running Workers.
+    legacy = await get_or_none(client, Deployment, f"{name}-coordinator", namespace)
+    if legacy and owned_by(legacy, meta.uid):
+        raise Blocked("Legacy coordinator Deployment detected. Migrate to a new RiffleCluster.")
+
+    endpoints = coordinator_endpoints(meta, spec.coordinator.replicas)
     worker_uid = None
     for manifest in resources(meta, spec):
         obj = await ensure(client, meta, manifest)
-        if isinstance(obj, Deployment) and not (obj.status and obj.status.readyReplicas):
-            async for pod in client.list(
-                Pod, namespace=namespace, labels={**labels(name, "coordinator")}
-            ):
-                if failure := scheduling_failure(pod):
-                    return Observation("Unschedulable", failure)
-            return Observation("StartingCoordinator", "Waiting for the coordinator gRPC listener")
-        if isinstance(obj, StatefulSet) and obj.metadata:
+        if not isinstance(obj, StatefulSet) or not obj.metadata:
+            continue
+        if obj.metadata.name == f"{name}-worker":
             worker_uid = obj.metadata.uid
+            continue
+        # Gate cold start only. A failed coordinator must not hide the health
+        # of an existing Worker fleet or prevent probing the surviving peer.
+        if not obj.status or obj.status.readyReplicas != len(endpoints):
+            existing = await get_or_none(client, StatefulSet, f"{name}-worker", namespace)
+            if existing is None:
+                async for pod in client.list(
+                    Pod, namespace=namespace, labels={**labels(name, "coordinator")}
+                ):
+                    if failure := scheduling_failure(pod):
+                        return Observation("Unschedulable", failure, endpoints=endpoints)
+                return Observation(
+                    "StartingCoordinator",
+                    "Waiting for all coordinator gRPC listeners",
+                    endpoints=endpoints,
+                )
     if not worker_uid:
         raise Blocked("Worker StatefulSet missing UID")
 
@@ -217,30 +249,58 @@ async def sync_cluster(
         pod
         async for pod in client.list(Pod, namespace=namespace, labels={**labels(name, "worker")})
     ]
-    try:
-        servers, available = await registered_servers(coordinator_endpoint(name))
-    except grpc.aio.AioRpcError as exc:
-        replicas, ready, _ = worker_counts(pods, worker_uid, set())
+    return await observe_workers(pods, worker_uid, desired, endpoints)
+
+
+async def observe_workers(
+    pods: list[Pod], worker_uid: str, desired: int, endpoints: list[str]
+) -> Observation:
+    async def probe(endpoint: str) -> tuple[set[str], bool] | None:
+        try:
+            return await registered_servers(endpoint)
+        except grpc.aio.AioRpcError:
+            return None
+
+    results = await asyncio.gather(*(probe(endpoint) for endpoint in endpoints))
+    replicas, ready, worker_ids = worker_inventory(pods, worker_uid)
+    registered = available = 0
+    problems = []
+    for endpoint, result in zip(endpoints, results, strict=True):
+        if result is None:
+            problems.append(f"{endpoint} unreachable")
+            continue
+        servers, serving = result
+        count = len(worker_ids & servers)
+        # Never combine disjoint registrations from different coordinators.
+        registered = max(registered, count)
+        if serving and count == desired:
+            available += 1
+        else:
+            problems.append(f"{endpoint} registered {count}/{desired}, serving {serving}")
+
+    def report(reason: Reason, message: str) -> Observation:
         return Observation(
-            "CoordinatorUnavailable",
-            f"Coordinator RPC failed: {exc.code().name}",
-            ready,
+            reason,
+            message,
+            ready=ready,
+            registered=registered,
             replicas=replicas,
+            endpoints=endpoints,
+            available=available,
         )
-    replicas, ready, registered = worker_counts(pods, worker_uid, servers)
-    if ready == registered == desired and available:
-        return Observation(
-            "WorkersRegistered", "All workers ready and registered", ready, registered, replicas
+
+    if ready == replicas == desired and available:
+        if problems:
+            return report("CoordinatorDegraded", "; ".join(problems))
+        return report(
+            "WorkersRegistered", "All workers ready and registered with every coordinator"
         )
     for pod in pods:
         if owned_by(pod, worker_uid) and (failure := scheduling_failure(pod)):
-            return Observation("Unschedulable", failure, ready, registered, replicas)
-    return Observation(
-        "WaitingForWorkers",
-        f"Desired {desired}, ready {ready}, registered {registered}, service available {available}",
-        ready,
-        registered,
-        replicas,
+            return report("Unschedulable", failure)
+    return report(
+        "CoordinatorUnavailable" if all(r is None for r in results) else "WaitingForWorkers",
+        ", ".join([f"Desired {desired}, ready {ready}", *problems]),
     )
 
 

@@ -4,19 +4,21 @@ import tomllib
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import grpc
 import yaml
 from lightkube.models.meta_v1 import ObjectMeta
-from lightkube.resources.apps_v1 import StatefulSet
+from lightkube.resources.apps_v1 import Deployment, StatefulSet
 from lightkube.resources.core_v1 import ConfigMap, Pod
 
 from controller import (
     Blocked,
     Observation,
     ensure,
+    observe_workers,
     reconcile_spec,
     status_for,
     sync_cluster,
-    worker_counts,
+    worker_inventory,
 )
 from models import ClusterMetadata, ClusterSpec, EphemeralDisk, HostPathDisk
 from resources import pod_template, resources, worker_config
@@ -44,13 +46,21 @@ class RenderTests(unittest.TestCase):
         meta, spec = cluster()
         rendered = [obj.to_dict() for obj in resources(meta, spec)]
         config = tomllib.loads(rendered[0]["data"]["worker.toml"])
-        self.assertEqual(config["coordinator_quorum"], ["demo-coordinator:21000"])
+        self.assertEqual(
+            config["coordinator_quorum"],
+            [
+                "demo-coordinator-0.test:21000",
+                "demo-coordinator-1.test:21000",
+            ],
+        )
         self.assertFalse(config["fallback_random_ports_enable"])
         stateful_set = rendered[-1]["spec"]
         self.assertEqual(stateful_set["updateStrategy"]["type"], "OnDelete")
         pod = stateful_set["template"]["spec"]
         wait = pod["initContainers"][0]
-        self.assertIn("/dev/tcp/demo-coordinator/21000", wait["command"][-1])
+        self.assertEqual(
+            wait["command"][-3:], ["21000", "demo-coordinator-0", "demo-coordinator-1"]
+        )
         container = pod["containers"][0]
         paths = [v["mountPath"] for v in container["volumeMounts"] if v["name"] == "data"]
         self.assertEqual(paths, ["/data/riffle"])
@@ -60,6 +70,38 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(env["valueFrom"]["fieldRef"]["fieldPath"], "status.podIP")
         for manifest in rendered:
             self.assertEqual(manifest["metadata"]["namespace"], "test")
+
+    def test_coordinator_services_map_to_distinct_ordinals(self) -> None:
+        meta, spec = cluster()
+        for count in (1, 2):
+            spec.coordinator.replicas = count
+            rendered = [r.to_dict() for r in resources(meta, spec)]
+            manifests = {
+                obj["metadata"]["name"]: obj for obj in rendered if obj["kind"] == "Service"
+            }
+            self.assertEqual(len(manifests), count + 2)
+            self.assertEqual(manifests["demo-coordinator"]["spec"]["clusterIP"], "None")
+            sts = rendered[-2]["spec"]
+            self.assertEqual(sts["serviceName"], "demo-coordinator")
+            self.assertEqual(sts["replicas"], count)
+            self.assertEqual(sts["podManagementPolicy"], "Parallel")
+            container = sts["template"]["spec"]["containers"][0]
+            self.assertEqual(container["lifecycle"]["preStop"]["sleep"]["seconds"], 5)
+            hosts = [f"demo-coordinator-{i}" for i in range(count)]
+            for host in hosts:
+                service = manifests[host]["spec"]
+                self.assertNotIn("clusterIP", service)
+                self.assertEqual(
+                    service["selector"],
+                    {
+                        **sts["selector"]["matchLabels"],
+                        "statefulset.kubernetes.io/pod-name": host,
+                    },
+                )
+            self.assertEqual(
+                tomllib.loads(worker_config(meta, spec))["coordinator_quorum"],
+                [f"{host}.test:21000" for host in hosts],
+            )
 
     def test_native_config_overrides_preserve_generated_siblings(self) -> None:
         meta, spec = cluster("config")
@@ -169,7 +211,7 @@ class RenderTests(unittest.TestCase):
     def test_memory_only(self) -> None:
         meta, spec = cluster()
         spec.worker.storage = "MEMORY"
-        self.assertNotIn("localfile_store", tomllib.loads(worker_config("demo", spec.worker)))
+        self.assertNotIn("localfile_store", tomllib.loads(worker_config(meta, spec)))
         pod = list(resources(meta, spec))[-1].to_dict()["spec"]["template"]["spec"]
         self.assertEqual([v["name"] for v in pod["volumes"]], ["config"])
 
@@ -183,7 +225,7 @@ class RenderTests(unittest.TestCase):
         rendered = [obj.to_dict() for obj in resources(meta, spec)]
         self.assertEqual(
             [manifest["kind"] for manifest in rendered],
-            ["ConfigMap", "Service", "Service", "Deployment", "StatefulSet"],
+            ["ConfigMap", "Service", "Service", "Service", "Service", "StatefulSet", "StatefulSet"],
         )
         coordinator = rendered[-2]["spec"]["template"]["spec"]
         self.assertEqual([v["name"] for v in coordinator["volumes"]], ["config"])
@@ -258,7 +300,7 @@ class RenderTests(unittest.TestCase):
         for manifest in rendered:
             self.assertEqual(manifest["metadata"]["namespace"], "test")
 
-    def test_counts_only_current_owned_pods_and_matching_registrations(self) -> None:
+    def test_inventory_counts_only_current_owned_pods(self) -> None:
         def pod(uid: str, ip: str, deleted: bool = False) -> Pod:
             metadata: dict[str, object] = {"ownerReferences": [owner(uid)]}
             if deleted:
@@ -282,8 +324,8 @@ class RenderTests(unittest.TestCase):
                 {"metadata": {"ownerReferences": [owner("a")]}, "status": {"phase": "Pending"}}
             ),
         ]
-        registered = {f"10.0.0.{i}-21100-22200" for i in [1, 3, 4, 5]}
-        self.assertEqual(worker_counts(pods, "a", registered), (3, 2, 1))
+        expected_ids = {f"10.0.0.{i}-21100-22200" for i in [1, 2]}
+        self.assertEqual(worker_inventory(pods, "a"), (3, 2, expected_ids))
 
     def test_ready_condition_is_stable(self) -> None:
         meta, _ = cluster()
@@ -293,12 +335,64 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(status_for(meta, observation, status), status)
 
 
+class RegistrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_coordinator_must_see_the_entire_fleet(self) -> None:
+        meta, _ = cluster()
+        endpoints = ["first:21000", "second:21000"]
+        pods = [
+            Pod.from_dict(
+                {
+                    "metadata": {"ownerReferences": [owner("workers")]},
+                    "status": {"podIP": ip, "conditions": [{"type": "Ready", "status": "True"}]},
+                }
+            )
+            for ip in ("10.0.0.1", "10.0.0.2")
+        ]
+        first = {"10.0.0.1-21100-22200"}
+        second = {"10.0.0.2-21100-22200", "10.0.0.99-21100-22200"}
+        complete = (first | second, True)
+        offline = grpc.aio.AioRpcError(grpc.StatusCode.UNAVAILABLE)
+        for results, phase, count, registered in (
+            ([complete, complete], "Ready", 2, 2),
+            ([offline, complete], "Degraded", 1, 2),
+            ([complete, (second, True)], "Degraded", 1, 2),
+            ([(first, True), (second, True)], "Pending", 0, 1),
+            ([(first | second, False), offline], "Pending", 0, 2),
+            ([offline, offline], "Pending", 0, 0),
+        ):
+            with (
+                self.subTest(results=results),
+                patch("controller.registered_servers", side_effect=results),
+            ):
+                observation = await observe_workers(pods, "workers", 2, endpoints)
+                status = status_for(meta, observation, None)
+                self.assertEqual(status["phase"], phase)
+                self.assertEqual(status["availableCoordinators"], count)
+                self.assertEqual(status["registeredReplicas"], registered)
+                self.assertEqual(status["coordinatorEndpoints"], endpoints)
+                self.assertEqual(status["conditions"][0]["status"], "True" if count else "False")
+
+
 class GuardTests(unittest.IsolatedAsyncioTestCase):
     @patch.dict(os.environ, {"RIFFLE_HOST_PATHS": "/data1/riffle,/data2/riffle-backup"})
     async def test_hostpaths_require_exact_approval_before_any_writes(self) -> None:
         client = AsyncMock()
         with self.assertRaisesRegex(Blocked, "/data2/riffle "):
             await sync_cluster(client, *cluster("hostpath"))
+        client.create.assert_not_awaited()
+        client.apply.assert_not_awaited()
+
+    async def test_legacy_cluster_requires_migration_before_writes(self) -> None:
+        meta, spec = cluster()
+        client = AsyncMock()
+        client.get.return_value = Deployment.from_dict(
+            {
+                "metadata": {"ownerReferences": [owner(meta.uid)]},
+                "spec": {"selector": {}, "template": {}},
+            }
+        )
+        with self.assertRaisesRegex(Blocked, "Legacy coordinator"):
+            await sync_cluster(client, meta, spec)
         client.create.assert_not_awaited()
         client.apply.assert_not_awaited()
 

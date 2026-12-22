@@ -15,7 +15,11 @@ rules:
     resources: [riffleclusters/status]
     verbs: [get, patch]
   - apiGroups: [apps]
-    resources: [deployments, statefulsets]
+    # Detect Deployment-based clusters before changing their configuration.
+    resources: [deployments]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [statefulsets]
     verbs: [get, create, patch]
   - apiGroups: [""]
     resources: [services, configmaps]

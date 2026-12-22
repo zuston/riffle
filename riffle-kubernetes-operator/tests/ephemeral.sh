@@ -5,8 +5,10 @@ cd "$(dirname "$0")/.."
 export KUBECONFIG="$PWD/.local/kubeconfig"
 export LC_ALL=C
 
+profile=${PROFILE:-riffle-dev}
+[[ "$profile" == riffle-dev || "$profile" == riffle-drain ]]
 riffle_kubectl() {
-    kubectl --context=riffle-dev --namespace=riffle-system "$@"
+    kubectl --context="$profile" --namespace=riffle-system "$@"
 }
 
 field() {

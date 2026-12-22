@@ -42,6 +42,7 @@ metadata: {generateName: scheduling-control-}
 spec:
   image: riffle-dev:local
   coordinator:
+    replicas: 1
     nodeSelector:
       kubernetes.io/hostname: $secondary
   worker:
@@ -50,6 +51,8 @@ YAML
 )
 # Use hostname as a topology domain on Minikube, which has no zone labels.
 name=$(sed -e 's/^  name: scheduling-demo$/  generateName: scheduling-test-/' \
+    -e 's/^  coordinator:$/  coordinator:\
+    replicas: 1/' \
     -e "s|example.com/dedicated|$taint|" \
     -e 's|topology.kubernetes.io/zone|kubernetes.io/hostname|' deploy/scheduling.yaml |
     riffle_kubectl create -f - -o jsonpath='{.metadata.name}')
@@ -65,7 +68,7 @@ worker_hosts=$(riffle_kubectl get pods \
     -l "app.kubernetes.io/instance=$name,app.kubernetes.io/component=worker" \
     -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort)
 test "$worker_hosts" = "$(printf '%s\n%s' "$primary" "$secondary")"
-riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator:21000" 2 < tests/shuffle.py
+riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator-0:21000" 2 < tests/shuffle.py
 
 # A third Worker must stay Pending instead of sharing an existing host.
 riffle_kubectl scale "rifflecluster/$name" --replicas=3

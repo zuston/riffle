@@ -53,7 +53,7 @@ riffle_kubectl get rifflecluster "$name"
 test "$(riffle_kubectl get rifflecluster "$name" -o jsonpath='{.status.registeredReplicas}')" = 2
 
 # Check the files mounted in the running containers, including defaults next to overrides.
-riffle_kubectl exec "deployment/$name-coordinator" -- cat /etc/riffle/coordinator.toml |
+riffle_kubectl exec "pod/$name-coordinator-0" -- cat /etc/riffle/coordinator.toml |
     riffle_kubectl exec -i deployment/riffle-operator -- python -c '
 import sys, tomllib
 config = tomllib.load(sys.stdin.buffer)
@@ -72,7 +72,7 @@ assert config["localfile_store"]["write_concurrency_per_disk"] == 6
 assert config["hybrid_store"]["memory_spill_high_watermark"] == 0.77
 '
 # Both workers advertise the configured tag. The coordinator caps the request at one.
-riffle_kubectl exec -i deployment/riffle-operator -- python - --config "$name-coordinator:21000" < tests/shuffle.py
+riffle_kubectl exec -i deployment/riffle-operator -- python - --config "$name-coordinator-0:21000,$name-coordinator-1:21000" < tests/shuffle.py
 
 for patch in '{"worker":{"config":{"runtime_config":{"read_thread_num":8}}}}' '{"coordinator":{"config":null}}'; do
     if result=$(riffle_kubectl patch rifflecluster "$name" --dry-run=server --type=merge \
