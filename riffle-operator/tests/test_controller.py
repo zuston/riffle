@@ -19,7 +19,7 @@ from controller import (
     worker_counts,
 )
 from models import ClusterMetadata, ClusterSpec, EphemeralDisk, HostPathDisk
-from resources import resources, worker_config
+from resources import pod_template, resources, worker_config
 
 
 def cluster(example: str = "example") -> tuple[ClusterMetadata, ClusterSpec]:
@@ -102,6 +102,65 @@ class RenderTests(unittest.TestCase):
             config = tomllib.loads(manifest.data[f"{component}.toml"])
             self.assertEqual(config["grpc_port"], port)
             self.assertEqual(config["new_table"], options["new_table"])
+
+    def test_legacy_resource_defaults(self) -> None:
+        _, spec = cluster()
+        for component, memory in (("coordinator", "128Mi"), ("worker", "256Mi")):
+            pod = pod_template("demo", spec, component).to_dict()["spec"]
+            self.assertEqual(
+                pod["containers"][0]["resources"], {"requests": {"cpu": "100m", "memory": memory}}
+            )
+        spec.worker.memory_capacity = "8G"
+        pod = pod_template("demo", spec, "worker").to_dict()["spec"]
+        self.assertEqual(pod["containers"][0]["resources"]["requests"]["memory"], "8320Mi")
+
+    def test_independent_resources_and_no_toml_leak(self) -> None:
+        meta, spec = cluster("resources")
+        rendered = [obj.to_dict() for obj in resources(meta, spec)]
+        for config in rendered[0]["data"].values():
+            self.assertNotIn("resources", tomllib.loads(config))
+        coordinator, worker = [
+            obj["spec"]["template"]["spec"]["containers"][0]["resources"] for obj in rendered[-2:]
+        ]
+        self.assertEqual(
+            coordinator,
+            {
+                "requests": {"cpu": "250m", "memory": "256Mi"},
+                "limits": {"cpu": "1", "memory": "512Mi"},
+            },
+        )
+        self.assertEqual(
+            worker,
+            {
+                "requests": {"cpu": "500m", "memory": "512Mi"},
+                "limits": {"memory": "1Gi"},
+            },
+        )
+
+    def test_partial_resources_apply_per_key(self) -> None:
+        spec = ClusterSpec.model_validate(
+            {
+                "image": "test",
+                "coordinator": {"resources": {"limits": {"cpu": 2}}},
+                "worker": {"replicas": 1, "resources": {"limits": {"memory": "1Gi"}}},
+            }
+        )
+        coordinator = pod_template("demo", spec, "coordinator").to_dict()["spec"]
+        worker = pod_template("demo", spec, "worker").to_dict()["spec"]
+        self.assertEqual(
+            coordinator["containers"][0]["resources"],
+            {
+                "requests": {"cpu": "2", "memory": "128Mi"},
+                "limits": {"cpu": "2"},
+            },
+        )
+        self.assertEqual(
+            worker["containers"][0]["resources"],
+            {
+                "requests": {"cpu": "100m", "memory": "1Gi"},
+                "limits": {"memory": "1Gi"},
+            },
+        )
 
     def test_memory_only(self) -> None:
         meta, spec = cluster()
@@ -276,6 +335,18 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"spec.{component}.config", result.message)
             self.assertIn(path, result.message)
             self.assertFalse(client.mock_calls)
+
+    async def test_invalid_resources_blocked_before_writes(self) -> None:
+        meta, _ = cluster()
+        client = AsyncMock()
+        raw = {
+            "image": "test",
+            "worker": {"replicas": 1, "resources": {"limits": {"memory": "128M"}}},
+        }
+        result = await reconcile_spec(client, meta, raw, logging.getLogger("test"))
+        self.assertEqual(result.reason, "Blocked")
+        self.assertIn("resources.limits.memory", result.message)
+        self.assertFalse(client.mock_calls)
 
     async def test_invalid_spec_is_blocked_before_any_child_writes(self) -> None:
         meta, _ = cluster()

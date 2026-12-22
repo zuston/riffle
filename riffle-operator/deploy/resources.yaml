@@ -1,0 +1,27 @@
+apiVersion: riffle.io/v1alpha1
+kind: RiffleCluster
+metadata:
+  name: resources-demo
+spec:
+  image: riffle-dev:local
+  # Per-container resources are fixed at creation time. A limit without
+  # a request sets the request for the same resource to that limit.
+  coordinator:
+    resources:
+      requests:
+        cpu: 250m
+        memory: 256Mi
+      limits:
+        cpu: 1
+        memory: 512Mi
+  worker:
+    replicas: 1
+    # The Riffle data pool is part of the container's total memory.
+    memoryCapacity: 128M
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        # No CPU limit. Allow the worker to use available CPU.
+        memory: 1Gi

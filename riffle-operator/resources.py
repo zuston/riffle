@@ -166,6 +166,9 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
         capacity = spec.worker.memory_capacity
         memory_mib += int(capacity[:-1]) * (1024 if capacity.endswith("G") else 1)
 
+    compute = spec.worker.resources if is_worker else spec.coordinator.resources
+    # Mirror Kubernetes per resource: a limit implies a matching request unless specified.
+    requests = {"cpu": "100m", "memory": f"{memory_mib}Mi", **compute.limits, **compute.requests}
     container = core.Container(
         name=component,
         image=spec.image,
@@ -178,7 +181,7 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
         securityContext=core.SecurityContext(
             allowPrivilegeEscalation=False, capabilities=core.Capabilities(drop=["ALL"])
         ),
-        resources=core.ResourceRequirements(requests={"cpu": "100m", "memory": f"{memory_mib}Mi"}),
+        resources=core.ResourceRequirements(requests=requests, limits=compute.limits or None),
     )
     pod = core.PodSpec(
         automountServiceAccountToken=False,
