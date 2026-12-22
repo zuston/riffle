@@ -105,22 +105,35 @@ def round_trip(target: str, partition: int, app: str) -> None:
             unregister(server, app)
 
 
+def assign(quorum: str, request: pb.GetShuffleServerRequest) -> pb.GetShuffleAssignmentsResponse:
+    # Mirror the Riffle client's ordered retry, keeping the application and
+    # shuffle IDs unchanged. Only the coordinator RPC may be retried here.
+    for endpoint in quorum.split(","):
+        with grpc.insecure_channel(endpoint) as channel:
+            try:
+                result = call(CoordinatorServerStub(channel).getShuffleAssignments, request)
+            except (grpc.RpcError, RuntimeError) as exc:
+                print(f"Assignment failed on {endpoint}: {exc}")
+                continue
+            print(f"Assignment succeeded on {endpoint}")
+            return result
+    raise RuntimeError(f"No coordinator could assign this shuffle: {quorum}")
+
+
 def check(endpoint: str, requested: int, *, expected: int, tag: str = "GRPC") -> None:
     app = f"riffle-smoke-{uuid.uuid4().hex}"
-    with grpc.insecure_channel(endpoint) as channel:
-        coordinator = CoordinatorServerStub(channel)
-        result = call(
-            coordinator.getShuffleAssignments,
-            pb.GetShuffleServerRequest(
-                applicationId=app,
-                shuffleId=1,
-                partitionNum=requested * 2,
-                partitionNumPerRange=1,
-                dataReplica=1,
-                assignmentShuffleServerNumber=requested,
-                requireTags=[tag],
-            ),
-        )
+    result = assign(
+        endpoint,
+        pb.GetShuffleServerRequest(
+            applicationId=app,
+            shuffleId=1,
+            partitionNum=requested * 2,
+            partitionNumPerRange=1,
+            dataReplica=1,
+            assignmentShuffleServerNumber=requested,
+            requireTags=[tag],
+        ),
+    )
     assignments = {
         f"{s.ip}:{s.port}": part.startPartition for part in result.assignments for s in part.server
     }
@@ -203,6 +216,17 @@ if __name__ == "__main__":
         with grpc.insecure_channel(sys.argv[2]) as channel:
             action = spill if sys.argv[1] == "--spill" else unregister
             action(ShuffleServerStub(channel), sys.argv[3])
+    elif sys.argv[1] in ("--seed", "--verify"):
+        with grpc.insecure_channel(sys.argv[2]) as channel:
+            server = ShuffleServerStub(channel)
+            app = sys.argv[3]
+            if sys.argv[1] == "--seed":
+                register(server, app)
+                send(server, app, 0, app.encode())
+            else:
+                check_memory(server, app, 0, app.encode())
+                unregister(server, app)
+                print("Read back the original pre-failure block")
     elif sys.argv[1] == "--config":
         check(sys.argv[2], 2, expected=1, tag="native-config")
     else:

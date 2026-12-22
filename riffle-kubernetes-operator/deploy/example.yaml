@@ -4,6 +4,9 @@ metadata:
   name: demo
 spec:
   image: riffle-dev:local
+  # The default pair requires two eligible hosts. For one-node development,
+  # set coordinator: {replicas: 1} at creation. Use all status.coordinatorEndpoints
+  # for clients, e.g. demo-coordinator-0.riffle-system:21000,demo-coordinator-1.riffle-system:21000.
   worker:
     replicas: 2
     memoryCapacityRatio: 0.7

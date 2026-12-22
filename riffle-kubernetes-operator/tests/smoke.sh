@@ -54,8 +54,9 @@ echo "$result" | grep -F 'Scale-down is disabled'
 
 riffle_kubectl delete configmap "$name-config"
 riffle_kubectl wait --for=create "configmap/$name-config" --timeout=60s
-riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator:21000" 2 < tests/shuffle.py
+riffle_kubectl exec -i deployment/riffle-operator -- python - "$name-coordinator-0:21000,$name-coordinator-1:21000" 2 < tests/shuffle.py
 cleanup
 trap - EXIT
-riffle_kubectl wait --for=delete "statefulset/$name-worker" "deployment/$name-coordinator" \
+riffle_kubectl wait --for=delete "statefulset/$name-worker" "statefulset/$name-coordinator" \
+    "service/$name-coordinator-0" "service/$name-coordinator-1" \
     "service/$name-worker" "service/$name-coordinator" "configmap/$name-config" --timeout=60s

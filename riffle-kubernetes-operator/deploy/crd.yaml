@@ -24,7 +24,7 @@ spec:
         - {name: Desired, type: integer, jsonPath: .spec.worker.replicas}
         - {name: Ready, type: integer, jsonPath: .status.readyReplicas}
         - {name: Registered, type: integer, jsonPath: .status.registeredReplicas}
-        - {name: Coordinator, type: string, jsonPath: .status.coordinatorEndpoint}
+        - {name: Coordinators, type: integer, jsonPath: .status.availableCoordinators}
       schema:
         openAPIV3Schema:
           type: object
@@ -47,7 +47,19 @@ spec:
                 coordinator:
                   type: object
                   default: {}
+                  x-kubernetes-validations:
+                    - rule: "!has(self.podAntiAffinity) || self.podAntiAffinity == 'required' || (has(self.replicas) && self.replicas == 1)"
+                      message: Two coordinators must run on distinct hosts with required podAntiAffinity.
                   properties:
+                    replicas:
+                      description: Default to two independent coordinators. Use one for single-node development.
+                      type: integer
+                      default: 2
+                      minimum: 1
+                      maximum: 2
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Coordinator replicas are immutable. Create a new cluster to change the quorum.
                     nodeSelector: &nodeSelector
                       description: Require every node label to match. Values must be strings.
                       type: object
@@ -93,7 +105,7 @@ spec:
                       description: Spread this cluster's same-component Pods across distinct hosts. Required leaves excess replicas pending.
                       type: string
                       enum: [disabled, preferred, required]
-                      default: disabled
+                      default: required
                       x-kubernetes-validations: [*immutableScheduling]
                     topologySpreadConstraints: &topologySpreadConstraints
                       description: Spread matching Pods of this component and cluster across eligible topology domains.
@@ -222,7 +234,9 @@ spec:
                   properties:
                     nodeSelector: *nodeSelector
                     tolerations: *tolerations
-                    podAntiAffinity: *podAntiAffinity
+                    podAntiAffinity:
+                      <<: *podAntiAffinity
+                      default: disabled
                     topologySpreadConstraints: *topologySpreadConstraints
                     resources: *computeResources
                     config:
@@ -364,6 +378,13 @@ spec:
                 observedGeneration: {type: integer, format: int64}
                 phase: {type: string}
                 coordinatorEndpoint: {type: string}
+                coordinatorEndpoints:
+                  description: Stable, namespace-qualified gRPC addresses in ordinal order. Configure clients with all entries.
+                  type: array
+                  items: {type: string}
+                availableCoordinators:
+                  description: Coordinators reporting an available service and all desired Workers registered.
+                  type: integer
                 replicas: {type: integer}
                 readyReplicas: {type: integer}
                 registeredReplicas: {type: integer}

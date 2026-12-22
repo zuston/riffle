@@ -11,19 +11,33 @@ from resources import labels, pod_template
 
 
 class SchedulingTests(unittest.TestCase):
-    def test_unconfigured_pods_keep_existing_scheduling(self) -> None:
+    def test_only_coordinators_require_distinct_hosts_by_default(self) -> None:
         spec = ClusterSpec(image="test", worker=WorkerSpec(replicas=1))
-        for component in ("coordinator", "worker"):
-            pod = pod_template("demo", spec, component).to_dict()["spec"]
-            self.assertTrue(
-                {"nodeSelector", "tolerations", "affinity", "topologySpreadConstraints"}.isdisjoint(
-                    pod
-                )
+        worker = pod_template("demo", spec, "worker").to_dict()["spec"]
+        self.assertTrue(
+            {"nodeSelector", "tolerations", "affinity", "topologySpreadConstraints"}.isdisjoint(
+                worker
             )
+        )
+        coordinator = pod_template("demo", spec, "coordinator").to_dict()["spec"]
+        self.assertEqual(
+            coordinator["affinity"]["podAntiAffinity"][
+                "requiredDuringSchedulingIgnoredDuringExecution"
+            ],
+            [
+                {
+                    "topologyKey": "kubernetes.io/hostname",
+                    "labelSelector": {
+                        "matchLabels": labels("demo", "coordinator"),
+                    },
+                }
+            ],
+        )
 
     def test_independent_placement_and_cluster_scoped_selectors(self) -> None:
         example = yaml.safe_load(Path("deploy/scheduling.yaml").read_text())
         example["spec"]["coordinator"] = {
+            "replicas": 1,
             "nodeSelector": {
                 "cloud.google.com/compute-class": "control",
                 "kubernetes.io/arch": "amd64",

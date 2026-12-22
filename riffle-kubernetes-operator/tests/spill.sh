@@ -5,8 +5,10 @@ cd "$(dirname "$0")/.."
 export KUBECONFIG="$PWD/.local/kubeconfig"
 export LC_ALL=C
 
+profile=${PROFILE:-riffle-dev}
+[[ "$profile" == riffle-dev || "$profile" == riffle-drain ]]
 riffle_kubectl() {
-    kubectl --context=riffle-dev --namespace=riffle-system "$@"
+    kubectl --context="$profile" --namespace=riffle-system "$@"
 }
 
 rpc() {
@@ -15,6 +17,7 @@ rpc() {
 
 for pod in disk-demo-worker-0 disk-demo-worker-1; do
     uid=$(riffle_kubectl get pod "$pod" -o jsonpath='{.metadata.uid}')
+    node=$(riffle_kubectl get pod "$pod" -o jsonpath='{.spec.nodeName}')
     target="$pod.disk-demo-worker:21100"
     app="riffle-spill-$(uuidgen)"
     echo "Checking $pod ($app)"
@@ -23,7 +26,7 @@ for pod in disk-demo-worker-0 disk-demo-worker-1; do
     actual=()
     for root in /data1/riffle /data2/riffle; do
         path="$root/$pod-$uid/$app/1"
-        hashes=$(minikube -p riffle-dev ssh -- \
+        hashes=$(minikube -p "$profile" ssh --node="$node" -- \
             "sudo setpriv --reuid=65532 --regid=65532 --clear-groups sh -ec '
                 cd $path
                 for file in partition-*.data; do test -s \"\${file%.data}.index\"; done

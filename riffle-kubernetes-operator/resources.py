@@ -8,7 +8,7 @@ import tomli_w
 from lightkube.models import apps_v1 as apps
 from lightkube.models import core_v1 as core
 from lightkube.models.meta_v1 import LabelSelector, ObjectMeta
-from lightkube.resources.apps_v1 import Deployment, StatefulSet
+from lightkube.resources.apps_v1 import StatefulSet
 from lightkube.resources.core_v1 import ConfigMap, Service
 
 from models import (
@@ -20,7 +20,7 @@ from models import (
     WorkerSpec,
 )
 
-type ManagedResource = ConfigMap | Service | Deployment | StatefulSet
+type ManagedResource = ConfigMap | Service | StatefulSet
 type Component = Literal["worker", "coordinator"]
 
 COORDINATOR_PORT = 21000
@@ -30,8 +30,15 @@ HTTP_PORT = 19998
 URPC_PORT = 22200
 
 
-def coordinator_endpoint(name: str) -> str:
-    return f"{name}-coordinator:{COORDINATOR_PORT}"
+def coordinator_hosts(name: str, replicas: int) -> list[str]:
+    return [f"{name}-coordinator-{ordinal}" for ordinal in range(replicas)]
+
+
+def coordinator_endpoints(meta: ClusterMetadata, replicas: int) -> list[str]:
+    return [
+        f"{host}.{meta.namespace}:{COORDINATOR_PORT}"
+        for host in coordinator_hosts(meta.name, replicas)
+    ]
 
 
 def data_paths(worker: WorkerSpec) -> list[str]:
@@ -57,13 +64,14 @@ def render_config(defaults: NativeConfig, overrides: NativeConfig) -> str:
     return tomli_w.dumps(defaults)
 
 
-def worker_config(name: str, worker: WorkerSpec) -> str:
+def worker_config(meta: ClusterMetadata, spec: ClusterSpec) -> str:
+    worker = spec.worker
     config: NativeConfig = {
         "store_type": worker.storage,
         "grpc_port": WORKER_PORT,
         "urpc_port": URPC_PORT,
         "http_port": HTTP_PORT,
-        "coordinator_quorum": [coordinator_endpoint(name)],
+        "coordinator_quorum": [*coordinator_endpoints(meta, spec.coordinator.replicas)],
         "fallback_random_ports_enable": False,
         "conf_reload_enable": False,
         "urpc_config": {"get_index_rpc_version": "V2"},
@@ -227,6 +235,13 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
         ),
         resources=core.ResourceRequirements(requests=requests, limits=compute.limits or None),
     )
+    if not is_worker:
+        # Let kube-proxy remove the terminating endpoint while established
+        # heartbeat connections still work. Otherwise a reconnect to the old
+        # Pod during deletion can block the server's sequential heartbeat loop.
+        container.lifecycle = core.Lifecycle(
+            preStop=core.LifecycleHandler(sleep=core.SleepAction(seconds=5))
+        )
     pod = core.PodSpec(
         automountServiceAccountToken=False,
         securityContext=core.PodSecurityContext(
@@ -247,7 +262,8 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
             field_env("WORKER_IP", "status.podIP"),
             core.EnvVar(name="GRPC_PARALLELISM", value="2"),
         ]
-        # DNS may not be ready when the node restarts.
+        # The server keeps only connections established during startup. Check the
+        # entire quorum in one pass, including on replacement Worker Pods.
         pod.initContainers = [
             core.Container(
                 name="wait-for-coordinator",
@@ -257,7 +273,18 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
                 command=[
                     "bash",
                     "-c",
-                    f"until (: >/dev/tcp/{name}-coordinator/{COORDINATOR_PORT}); do sleep 2; done",
+                    dedent("""\
+                        while true; do
+                            ready=true
+                            for host in "$@"; do
+                                timeout 3 bash -c ': >/dev/tcp/$1/$0' "$0" "$host" || ready=false
+                            done
+                            if "$ready"; then exit 0; fi
+                            sleep 2
+                        done
+                    """),
+                    str(COORDINATOR_PORT),
+                    *coordinator_hosts(name, spec.coordinator.replicas),
                 ],
             )
         ]
@@ -281,7 +308,7 @@ def resources(meta: ClusterMetadata, spec: ClusterSpec) -> Iterator[ManagedResou
                 {"grpc_port": COORDINATOR_PORT, "http_port": COORDINATOR_HTTP_PORT},
                 spec.coordinator.config,
             ),
-            "worker.toml": worker_config(name, spec.worker),
+            "worker.toml": worker_config(meta, spec),
         },
     )
     for component, port in (("coordinator", COORDINATOR_PORT), ("worker", WORKER_PORT)):
@@ -290,15 +317,27 @@ def resources(meta: ClusterMetadata, spec: ClusterSpec) -> Iterator[ManagedResou
             spec=core.ServiceSpec(
                 selector=labels(name, component),
                 ports=[core.ServicePort(name="grpc", port=port, targetPort="grpc")],
-                clusterIP="None" if component == "worker" else None,
+                clusterIP="None",
             ),
         )
 
-    yield Deployment(
+    # Give each ordinal its own ClusterIP, stable even while the Pod has no
+    # endpoints. A shared load balancer could send both heartbeats to one Pod.
+    for host in coordinator_hosts(name, spec.coordinator.replicas):
+        selector = labels(name, "coordinator")
+        yield Service(
+            metadata=ObjectMeta(name=host, namespace=meta.namespace, labels=selector),
+            spec=core.ServiceSpec(
+                selector={**selector, "statefulset.kubernetes.io/pod-name": host},
+                ports=[core.ServicePort(name="grpc", port=COORDINATOR_PORT, targetPort="grpc")],
+            ),
+        )
+    yield StatefulSet(
         metadata=metadata("coordinator"),
-        spec=apps.DeploymentSpec(
-            replicas=1,
-            strategy=apps.DeploymentStrategy(type="Recreate"),
+        spec=apps.StatefulSetSpec(
+            serviceName=f"{name}-coordinator",
+            replicas=spec.coordinator.replicas,
+            podManagementPolicy="Parallel",
             selector=LabelSelector(matchLabels=labels(name, "coordinator")),
             template=pod_template(name, spec, "coordinator"),
         ),

@@ -6,7 +6,7 @@ MINIKUBE := minikube -p $(PROFILE)
 PYTHON := .venv/bin/python
 
 .NOTPARALLEL:
-.PHONY: up start images runtime operator install reload demo hostpath spill ephemeral test-ephemeral test-config test-resources test-scheduling status check smoke dev lint test stop
+.PHONY: up start images runtime operator install reload demo hostpath spill ephemeral test-ephemeral test-config test-resources test-scheduling test-failover status check smoke dev lint test stop
 
 up: start images install demo
 
@@ -15,7 +15,10 @@ start:
 	@if $(MINIKUBE) status >/dev/null 2>&1; then \
 	    echo "Using running Minikube profile $(PROFILE)"; \
 	else \
-	    $(MINIKUBE) start --driver=docker --container-runtime=docker --cpus=4 --memory=5120 --kubernetes-version=v1.37.0; \
+	    $(MINIKUBE) start --driver=docker --container-runtime=docker --nodes=2 --cpus=4 --memory=5120 --kubernetes-version=v1.37.0; \
+	fi
+	@if [ "$$($(KUBECTL) get nodes -o name | wc -l)" -lt 2 ]; then \
+	    echo "The default coordinator pair needs two hosts. Run: $(MINIKUBE) node add" >&2; exit 1; \
 	fi
 	kubectl --context=$(PROFILE) -n kube-system rollout status deployment/coredns --timeout=120s
 
@@ -47,11 +50,12 @@ demo:
 	$(KUBECTL) wait --for=condition=Ready rifflecluster/demo --timeout=180s
 
 hostpath:
-	$(MINIKUBE) ssh -- 'set -eu; for root in /data1/riffle /data2/riffle; do \
+	@set -eu; for node in $$($(KUBECTL) get nodes -o jsonpath='{.items[*].metadata.name}'); do \
+	$(MINIKUBE) ssh --node="$$node" -- 'set -eu; for root in /data1/riffle /data2/riffle; do \
 	    test ! -L "$$root"; \
 	    if [ ! -e "$$root" ]; then sudo install -d -m 0700 -o 65532 -g 65532 "$$root"; fi; \
 	    sudo setpriv --reuid=65532 --regid=65532 --clear-groups test -w "$$root"; \
-	done'
+	done'; done
 	$(KUBECTL) apply -f deploy/hostpath.yaml
 	$(KUBECTL) wait --for=condition=Ready rifflecluster/disk-demo --timeout=180s
 
@@ -75,11 +79,14 @@ test-resources:
 test-scheduling:
 	bash tests/scheduling.sh
 
+test-failover:
+	bash tests/failover.sh
+
 status:
 	$(KUBECTL) get riffleclusters,pods,services
 
 check:
-	$(KUBECTL) exec -i deployment/riffle-operator -- python - demo-coordinator:21000 \
+	$(KUBECTL) exec -i deployment/riffle-operator -- python - demo-coordinator-0:21000,demo-coordinator-1:21000 \
 	    $$($(KUBECTL) get rifflecluster/demo -o jsonpath='{.spec.worker.replicas}') < tests/shuffle.py
 
 smoke:
