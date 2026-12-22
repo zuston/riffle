@@ -243,16 +243,122 @@ riffle_kubectl get pods,svc,pvc
 
 ## Connect Spark
 
-Use all entries in `status.coordinatorEndpoints` for in-cluster clients.
-For example, a Spark job using the RSS plugin can use
+A Spark job can run in **another namespace** in the same Kubernetes cluster.
+The driver and executors need cluster DNS and network access to both
+Coordinator Services (TCP `21000`) and the assigned Worker **Pod IPs**
+(TCP `21100` for gRPC and `22200` for the `GRPC_NETTY` data path).
+Check NetworkPolicies on both sides. The operator creates no external ingress.
+Forwarding one Coordinator port to a laptop leaves the Worker IPs unreachable.
 
-```sh
---conf 'spark.rss.coordinator.quorum=demo-coordinator-0.riffle-system:21000,demo-coordinator-1.riffle-system:21000'
+### 1. Prepare the Spark image
+
+The operator deploys the shuffle service. Bring your own Spark driver and
+executor image with a compatible Apache Uniffle RSS client on both classpaths
+before Spark starts. The [integration build](../dev/integration/Dockerfile.base#L40-L72)
+uses Spark 3.5.0 and builds the shaded client from Uniffle commit
+`b1ac32ffee1015ab45277821b4015f21eb5cddca` with the `spark3.5` Maven profile.
+Use that recipe to produce `rss-client.jar` and copy it into your Spark image,
+assuming `SPARK_HOME=/opt/spark`.
+
+```dockerfile
+COPY rss-client.jar /opt/spark/jars/rss-client.jar
 ```
 
-The legacy `status.coordinatorEndpoint` names the shared headless Service.
-Jobs in other namespaces need DNS, access to both Services and direct access
-to assigned Worker Pod IPs. These Services provide no external network ingress.
+A missing `RssShuffleManager` or `UnifflePlugin` class usually means the
+client JAR is absent or incompatible. Check the **Spark** image first.
+
+### 2. Read the addresses and generate Spark properties
+
+Run this in the shell where you selected `CLUSTER`. It requires `jq`.
+Use every entry in the **plural** `status.coordinatorEndpoints`. The legacy
+singular field names the shared headless Service.
+
+```sh
+QUORUM=$(riffle_kubectl get rifflecluster "$CLUSTER" -o json | \
+  jq -er '.status.coordinatorEndpoints | select(length > 0) | join(",")')
+printf '%s\n' "$QUORUM"
+```
+
+For `demo` in `riffle-system`, expect
+
+```text
+demo-coordinator-0.riffle-system:21000,demo-coordinator-1.riffle-system:21000
+```
+
+Create a temporary properties file for the `MEMORY_LOCALFILE` examples.
+For an existing job, merge these keys into its Spark configuration before
+creating the SparkContext. Use Kryo to avoid the Java serializer error about object relocation.
+The [integration defaults](../dev/integration/spark-defaults.conf) use a
+Docker Compose hostname. Use the quorum from Kubernetes here.
+
+```sh
+RSS_CONF=$(mktemp)
+cat > "$RSS_CONF" <<EOF
+spark.shuffle.manager org.apache.spark.shuffle.RssShuffleManager
+spark.serializer org.apache.spark.serializer.KryoSerializer
+spark.plugins org.apache.spark.UnifflePlugin
+spark.rss.coordinator.quorum $QUORUM
+spark.rss.dynamicClientConf.enabled false
+spark.rss.storage.type MEMORY_LOCALFILE
+spark.rss.client.type GRPC_NETTY
+spark.rss.riffle.getMemoryDataUrpcVersion V2
+spark.rss.client.reassign.enabled true
+spark.rss.client.io.compression.codec zstd
+EOF
+```
+
+### 3. Submit a job on Kubernetes
+
+Use a Spark 3.5.0 submission client with access to the chosen Kubernetes
+context. Replace the Spark namespace, driver ServiceAccount and image below.
+The driver account needs permission to manage executor Pods and related
+resources in the **Spark namespace**. See [Spark on Kubernetes](https://spark.apache.org/docs/3.5.7/running-on-kubernetes.html#rbac).
+The example runs `GroupByTest` from the Spark examples JAR bundled in the
+image. Adjust the `local:///` path if your image stores it elsewhere.
+
+```sh
+SPARK_NS=replace-with-spark-namespace
+SPARK_SA=replace-with-spark-driver-service-account
+SPARK_IMAGE=replace-with-spark-image-including-rss
+API_SERVER=$(kubectl --context="$CTX" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+
+"$SPARK_HOME/bin/spark-submit" \
+  --master "k8s://$API_SERVER" --deploy-mode cluster \
+  --properties-file "$RSS_CONF" \
+  --conf "spark.kubernetes.context=$CTX" \
+  --conf "spark.kubernetes.namespace=$SPARK_NS" \
+  --conf "spark.kubernetes.authenticate.driver.serviceAccountName=$SPARK_SA" \
+  --conf "spark.kubernetes.container.image=$SPARK_IMAGE" \
+  --conf spark.executor.instances=2 \
+  --class org.apache.spark.examples.GroupByTest \
+  local:///opt/spark/examples/jars/spark-examples_2.12-3.5.0.jar 4 1000 64 4
+```
+
+### 4. Verify that Spark used Riffle
+
+Look for `RssShuffleManager` and `RegisterShuffle` with Worker addresses
+in driver logs. Match the Spark application ID to Worker logs. A successful
+SQL result alone does not prove that Spark used remote shuffle.
+
+```sh
+kubectl --context="$CTX" -n "$SPARK_NS" get pods -l spark-role=driver
+DRIVER_POD=replace-with-your-driver-pod
+kubectl --context="$CTX" -n "$SPARK_NS" logs "$DRIVER_POD" | grep -E 'RssShuffleManager|RegisterShuffle'
+riffle_kubectl logs -l "app.kubernetes.io/instance=$CLUSTER,app.kubernetes.io/component=worker" \
+  -c worker --prefix --since=10m --tail=100
+```
+
+For a smaller check inside an existing Spark client Pod, copy the generated
+properties file into that Pod and set `RSS_CONF` to its path there. Run the
+following **inside the Pod**. This uses two local Spark threads and the real
+remote Workers. Expect buckets 0 through 3 with 2,500 rows each.
+
+```sh
+"$SPARK_HOME/bin/spark-sql" --master 'local[2]' --properties-file "$RSS_CONF" \
+  --conf spark.sql.shuffle.partitions=4 \
+  --conf spark.sql.catalogImplementation=in-memory \
+  -e 'SELECT id % 4 AS bucket, count(*) AS n FROM range(0, 10000, 1, 4) GROUP BY id % 4 ORDER BY bucket'
+```
 
 ## Read cluster status
 
