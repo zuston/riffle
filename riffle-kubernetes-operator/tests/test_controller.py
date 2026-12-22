@@ -330,10 +330,55 @@ class RenderTests(unittest.TestCase):
 
     def test_ready_condition_is_stable(self) -> None:
         meta, _ = cluster()
-        observation = Observation("WorkersRegistered", "ok", 2, 2, replicas=2)
+        observation = Observation(
+            "WorkersRegistered",
+            "ok",
+            ready=2,
+            registered=2,
+            replicas=2,
+            endpoints=["only:21000"],
+            ready_coordinators=1,
+            available=1,
+            desired_workers=2,
+        )
         status = status_for(meta, observation, None)
+        self.assertEqual(
+            status["display"],
+            {
+                "coordinators": "1/1",
+                "workers": "2/2",
+                "registered": "2/2",
+            },
+        )
         status["conditions"][0]["lastTransitionTime"] = "2026-01-01T00:00:00Z"
         self.assertEqual(status_for(meta, observation, status), status)
+
+    def test_scale_progress_uses_desired_count_and_preserves_numeric_fields(self) -> None:
+        meta, _ = cluster()
+        observation = Observation(
+            "WaitingForWorkers",
+            "scaling",
+            ready=7,
+            registered=5,
+            replicas=8,
+            endpoints=["first:21000", "second:21000"],
+            ready_coordinators=2,
+            desired_workers=10,
+        )
+        status = status_for(meta, observation, None)
+        self.assertEqual(
+            status["display"],
+            {
+                "coordinators": "2/2",
+                "workers": "7/10",
+                "registered": "5/10",
+            },
+        )
+        self.assertEqual(status["phase"], "Pending")
+        self.assertEqual(status["replicas"], 8)
+        self.assertEqual(status["readyReplicas"], 7)
+        self.assertEqual(status["registeredReplicas"], 5)
+        self.assertEqual(status["availableCoordinators"], 0)
 
 
 class RegistrationTests(unittest.IsolatedAsyncioTestCase):
@@ -370,6 +415,9 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status["phase"], phase)
                 self.assertEqual(status["availableCoordinators"], count)
                 self.assertEqual(status["registeredReplicas"], registered)
+                responsive = sum(result is not offline for result in results)
+                self.assertEqual(status["display"]["coordinators"], f"{responsive}/2")
+                self.assertEqual(status["display"]["registered"], f"{registered}/2")
                 self.assertEqual(status["coordinatorEndpoints"], endpoints)
                 self.assertEqual(status["conditions"][0]["status"], "True" if count else "False")
 
@@ -460,4 +508,12 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         client.apply.assert_not_awaited()
         status = status_for(meta, result, None)
         self.assertEqual(status["phase"], "Blocked")
+        self.assertEqual(
+            status["display"],
+            {
+                "coordinators": "-",
+                "workers": "-",
+                "registered": "-",
+            },
+        )
         self.assertIn("spec.worker.replicas", status["conditions"][0]["message"])

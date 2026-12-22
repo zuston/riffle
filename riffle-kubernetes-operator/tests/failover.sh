@@ -89,6 +89,9 @@ for index in 0 1; do
     sleep 12
     test "$(field "pod/$victim" .status.phase)" = Pending
     test "$(field "$cluster" .status.availableCoordinators)" = 1
+    test "$(field "$cluster" .status.display.coordinators)" = 1/2
+    test "$(field "$cluster" .status.display.workers)" = 2/2
+    test "$(field "$cluster" .status.display.registered)" = 2/2
     test "$(field "$cluster" '.status.conditions[0].status')" = True
     riffle_kubectl get "$cluster"
     result=$(shuffle "$quorum" 2)

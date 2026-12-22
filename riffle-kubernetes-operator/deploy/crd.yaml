@@ -21,10 +21,10 @@ spec:
           statusReplicasPath: .status.replicas
       additionalPrinterColumns:
         - {name: Phase, type: string, jsonPath: .status.phase}
-        - {name: Desired, type: integer, jsonPath: .spec.worker.replicas}
-        - {name: Ready, type: integer, jsonPath: .status.readyReplicas}
-        - {name: Registered, type: integer, jsonPath: .status.registeredReplicas}
-        - {name: Coordinators, type: integer, jsonPath: .status.availableCoordinators}
+        - {name: Coordinators, type: string, jsonPath: .status.display.coordinators}
+        - {name: Workers, type: string, jsonPath: .status.display.workers}
+        - {name: Registered, type: string, jsonPath: .status.display.registered}
+        - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
       schema:
         openAPIV3Schema:
           type: object
@@ -388,6 +388,13 @@ spec:
                 replicas: {type: integer}
                 readyReplicas: {type: integer}
                 registeredReplicas: {type: integer}
+                display:
+                  type: object
+                  description: Human-readable progress for kubectl get. Numeric status fields remain available for automation.
+                  properties:
+                    coordinators: {type: string, description: Ready coordinator listeners / desired coordinators.}
+                    workers: {type: string, description: Ready Worker Pods / desired Workers.}
+                    registered: {type: string, description: Most current Workers registered on any one coordinator / desired Workers.}
                 conditions:
                   type: array
                   x-kubernetes-list-type: map
