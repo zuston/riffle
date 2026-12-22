@@ -11,6 +11,7 @@ riffle_kubectl() {
 
 expect_rejected() {
     local coordinator=$1 worker=$2 message=$3 result
+    local capacity=${4-'memoryCapacity: 1G'}
     if result=$(riffle_kubectl create --dry-run=server -f - 2>&1 <<YAML
 apiVersion: riffle.io/v1alpha1
 kind: RiffleCluster
@@ -18,7 +19,7 @@ metadata: {generateName: resources-check-}
 spec:
   image: riffle-dev:local
   coordinator: {resources: $coordinator}
-  worker: {replicas: 1, memoryCapacity: 1G, resources: $worker}
+  worker: {replicas: 1, resources: $worker, $capacity}
 YAML
     ); then
         echo "Unexpectedly accepted $coordinator / $worker" >&2
@@ -33,7 +34,14 @@ expect_rejected '{}' '{limits: {memory: 900Mi}}' 'limits.memory must exceed memo
 expect_rejected '{requests: {cpu: 0}}' '{}' 'spec.coordinator.resources.requests.cpu'
 expect_rejected '{}' '{requests: {memory: 2GB}}' 'spec.worker.resources.requests.memory'
 
-name=$(sed 's/^  name: resources-demo$/  generateName: resources-test-/' deploy/resources.yaml |
+expect_rejected '{}' '{}' 'memoryCapacityRatio' 'memoryCapacityRatio: 0'
+expect_rejected '{}' '{}' 'memoryCapacityRatio' 'memoryCapacityRatio: 1'
+expect_rejected '{}' '{}' 'mutually exclusive' 'memoryCapacityRatio: 0.6, memoryCapacity: 1G'
+expect_rejected '{}' '{requests: {memory: 512Mi}, limits: {memory: 1Gi}}' 'must exceed the pool' ''
+
+# Enable local metrics only in the test so we can check the running Server's actual pool.
+name=$(awk '/^  name: resources-demo$/ {print "  generateName: resources-test-"; next}
+           {print} /^  worker:$/ {print "    config: {metrics: {}}"}' deploy/resources.yaml |
     riffle_kubectl create -f - -o jsonpath='{.metadata.name}')
 cleanup() {
     riffle_kubectl delete rifflecluster "$name" --timeout=60s --ignore-not-found
@@ -58,10 +66,11 @@ riffle_kubectl get rifflecluster "$name"
 riffle_kubectl get pods -l "app.kubernetes.io/instance=$name" -o json |
     riffle_kubectl exec -i deployment/riffle-operator -- python -c '
 import json, sys
+from urllib.request import urlopen
 pods = json.load(sys.stdin)["items"]
 expected = {
     "coordinator": {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}},
-    "worker": {"requests": {"cpu": "500m", "memory": "512Mi"}, "limits": {"memory": "1Gi"}},
+    "worker": {"requests": {"cpu": "500m", "memory": "768Mi"}, "limits": {"memory": "1Gi"}},
 }
 components = []
 for pod in pods:
@@ -70,6 +79,12 @@ for pod in pods:
     actual = container["resources"]
     print(pod["metadata"]["name"], actual)
     assert actual == expected[component], actual
+    if component == "worker":
+        ip = pod["status"]["podIP"]
+        with urlopen(f"http://{ip}:19998/metrics", timeout=5) as response:
+            capacity = next(int(line.split()[1]) for line in response if line.startswith(b"memory_capacity "))
+        print("Effective shuffle pool in bytes", capacity)
+        assert capacity == 1024**3 * 7 // 10
     components.append(component)
 assert sorted(components) == ["coordinator", "worker", "worker"]
 '
