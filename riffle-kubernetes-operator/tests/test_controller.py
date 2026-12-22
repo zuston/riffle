@@ -49,8 +49,8 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(
             config["coordinator_quorum"],
             [
-                "demo-coordinator-0.test:21000",
-                "demo-coordinator-1.test:21000",
+                "demo-coordinator-0.demo-coordinator:21000",
+                "demo-coordinator-1.demo-coordinator:21000",
             ],
         )
         self.assertFalse(config["fallback_random_ports_enable"])
@@ -59,7 +59,8 @@ class RenderTests(unittest.TestCase):
         pod = stateful_set["template"]["spec"]
         wait = pod["initContainers"][0]
         self.assertEqual(
-            wait["command"][-3:], ["21000", "demo-coordinator-0", "demo-coordinator-1"]
+            wait["command"][-3:],
+            ["21000", "demo-coordinator-0.demo-coordinator", "demo-coordinator-1.demo-coordinator"],
         )
         container = pod["containers"][0]
         paths = [v["mountPath"] for v in container["volumeMounts"] if v["name"] == "data"]
@@ -86,7 +87,7 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(sts["replicas"], count)
             self.assertEqual(sts["podManagementPolicy"], "Parallel")
             container = sts["template"]["spec"]["containers"][0]
-            self.assertEqual(container["lifecycle"]["preStop"]["sleep"]["seconds"], 5)
+            self.assertEqual(container["lifecycle"]["preStop"]["sleep"]["seconds"], 8)
             hosts = [f"demo-coordinator-{i}" for i in range(count)]
             for host in hosts:
                 service = manifests[host]["spec"]
@@ -100,7 +101,7 @@ class RenderTests(unittest.TestCase):
                 )
             self.assertEqual(
                 tomllib.loads(worker_config(meta, spec))["coordinator_quorum"],
-                [f"{host}.test:21000" for host in hosts],
+                [f"{host}.demo-coordinator:21000" for host in hosts],
             )
 
     def test_native_config_overrides_preserve_generated_siblings(self) -> None:
