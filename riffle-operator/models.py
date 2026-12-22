@@ -1,9 +1,18 @@
 """Validate the RiffleCluster fields used by the controller before writing child resources."""
 
 import re
+from decimal import Decimal, InvalidOperation
 from typing import Annotated, ClassVar, Literal, Self, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    field_validator,
+    model_validator,
+)
 
 
 class ClusterMetadata(BaseModel):
@@ -24,6 +33,9 @@ class HostPathDisk(SpecModel):
     path: str = Field(max_length=256, pattern=r"^(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$")
 
 
+QUANTITY = re.compile(r"\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?")
+
+
 class EphemeralDisk(SpecModel):
     type: Literal["ephemeral"]
     storage_class_name: str = Field(
@@ -37,10 +49,7 @@ class EphemeralDisk(SpecModel):
     @classmethod
     def positive_quantity(cls, value: str) -> str:
         # Preserve the original Kubernetes quantity (including fractional and exponent forms).
-        match = re.fullmatch(
-            r"\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?",
-            value,
-        )
+        match = QUANTITY.fullmatch(value)
         if not match or not match[1].strip("0."):
             raise ValueError("expected a positive Kubernetes storage quantity, e.g. 10Gi")
         return value
@@ -54,7 +63,62 @@ type ConfigValue = str | bool | int | FiniteFloat | list[ConfigValue] | dict[str
 type NativeConfig = dict[str, ConfigValue]
 
 
+def quantity_string(value: object) -> object:
+    # The CRD accepts both integer cores/bytes and strings. Keep booleans invalid.
+    return str(value) if type(value) is int else value
+
+
+type ResourceMap = dict[
+    Literal["cpu", "memory"],
+    Annotated[str, Field(max_length=64), BeforeValidator(quantity_string)],
+]
+
+
+# Lightkube rounds to 0.001 and does not recognize all Kubernetes quantity suffixes.
+QUANTITY_UNITS = {
+    **{
+        unit: Decimal(1000) ** i
+        for i, unit in enumerate(("n", "u", "m", "", "k", "M", "G", "T", "P", "E"), -3)
+    },
+    **{f"{unit}i": Decimal(1024) ** i for i, unit in enumerate("KMGTPE", 1)},
+}
+
+
+def quantity_value(value: str) -> Decimal:
+    """Compare quantities in cores or bytes without changing the input sent to Kubernetes."""
+    match = QUANTITY.fullmatch(value)
+    if not match:
+        raise ValueError("expected a positive Kubernetes quantity")
+    number, suffix = match.groups("")
+    if suffix in QUANTITY_UNITS:
+        return Decimal(number) * QUANTITY_UNITS[suffix]
+    # The remaining suffix form is a decimal exponent, e.g. 1e9.
+    try:
+        return Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("invalid Kubernetes quantity exponent") from exc
+
+
+class ComputeResources(SpecModel):
+    requests: ResourceMap = Field(default_factory=dict)
+    limits: ResourceMap = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_quantities(self) -> Self:
+        for section, amounts in (("requests", self.requests), ("limits", self.limits)):
+            for key, value in amounts.items():
+                minimum = Decimal("0.001") if key == "cpu" else Decimal(1)
+                if quantity_value(value) < minimum:
+                    raise ValueError(f"{section}.{key} must be at least {minimum}")
+        for key, request in self.requests.items():
+            limit = self.limits.get(key)
+            if limit is not None and quantity_value(request) > quantity_value(limit):
+                raise ValueError(f"requests.{key} must not exceed limits.{key}")
+        return self
+
+
 class ComponentSpec(SpecModel):
+    resources: ComputeResources = Field(default_factory=ComputeResources)
     config: NativeConfig = Field(default_factory=dict)
     protected: ClassVar[frozenset[str]] = frozenset({"grpc_port", "http_port"})
     tables: ClassVar[frozenset[str]] = frozenset()
@@ -102,6 +166,19 @@ class WorkerSpec(ComponentSpec):
     )
     storage: Literal["MEMORY", "MEMORY_LOCALFILE"] = "MEMORY_LOCALFILE"
     disks: list[Disk] | None = Field(default=None, min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def check_memory(self) -> Self:
+        # Riffle parses M and G as decimal units. Compare them with Mi/Gi in bytes.
+        capacity = quantity_value(self.memory_capacity)
+        for section, amounts in (
+            ("requests", self.resources.requests),
+            ("limits", self.resources.limits),
+        ):
+            memory = amounts.get("memory")
+            if memory is not None and quantity_value(memory) <= capacity:
+                raise ValueError(f"resources.{section}.memory must exceed memoryCapacity")
+        return self
 
     @model_validator(mode="after")
     def check_disks(self) -> Self:

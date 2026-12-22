@@ -73,6 +73,74 @@ class ModelTests(unittest.TestCase):
                 {"replicas": 1, "storage": "MEMORY", "config": {"localfile_store": {}}}
             )
 
+    def test_resource_quantity_comparison(self) -> None:
+        spec = CoordinatorSpec.model_validate(
+            {
+                "resources": {
+                    "requests": {"cpu": "1500m", "memory": "1.5Gi"},
+                    "limits": {"cpu": "1.5", "memory": "1536Mi"},
+                }
+            }
+        )
+        self.assertEqual(spec.resources.requests["memory"], "1.5Gi")
+        for key, request, limit in (
+            ("cpu", 2, "1900m"),
+            ("cpu", "1.0001", 1),
+            ("memory", "1Gi", "1G"),
+            ("memory", "2E9", "1500M"),
+        ):
+            with (
+                self.subTest(key=key, request=request),
+                self.assertRaisesRegex(
+                    ValidationError, f"requests.{key} must not exceed limits.{key}"
+                ),
+            ):
+                CoordinatorSpec.model_validate(
+                    {"resources": {"requests": {key: request}, "limits": {key: limit}}}
+                )
+
+    def test_worker_memory_must_leave_room_for_the_process(self) -> None:
+        for section in ("requests", "limits"):
+            for value in ("1G", "1000M", "1e9", 1_000_000_000, "900Mi"):
+                with (
+                    self.subTest(section=section, value=value),
+                    self.assertRaisesRegex(
+                        ValidationError, f"resources.{section}.memory must exceed memoryCapacity"
+                    ),
+                ):
+                    WorkerSpec.model_validate(
+                        {
+                            "replicas": 1,
+                            "memoryCapacity": "1G",
+                            "resources": {section: {"memory": value}},
+                        }
+                    )
+        # Riffle's 1G is decimal, while Kubernetes 1Gi is binary.
+        worker = WorkerSpec.model_validate(
+            {
+                "replicas": 1,
+                "memoryCapacity": "1G",
+                "resources": {"requests": {"memory": "1Gi"}},
+            }
+        )
+        self.assertEqual(worker.resources.requests["memory"], "1Gi")
+
+    def test_resource_fields_are_strict(self) -> None:
+        for invalid in (
+            {"request": {"cpu": 1}},
+            {"requests": {"gpu": "1"}},
+            {"requests": {"cpu": True}},
+            {"requests": {"cpu": "0.5m"}},
+            {"limits": {"memory": 0}},
+            {"limits": {"memory": "-1Gi"}},
+            {"requests": {"memory": "10GB"}},
+            {"requests": {"cpu": "NaN"}},
+            {"limits": {"memory": None}},
+            {"requests": []},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                CoordinatorSpec.model_validate({"resources": invalid})
+
     def test_invalid_disks(self) -> None:
         host = {"type": "hostPath", "path": "/data1/riffle"}
         claim = {"type": "ephemeral", "storageClassName": "standard", "size": "1Gi"}

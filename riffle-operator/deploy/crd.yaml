@@ -48,6 +48,45 @@ spec:
                   type: object
                   default: {}
                   properties:
+                    resources: &computeResources
+                      description: Per-container CPU and memory. A limit alone also sets the request for that resource.
+                      type: object
+                      default: {requests: {}, limits: {}}
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Resources are immutable. Create a new cluster to change them.
+                        - rule: >-
+                            !has(self.requests.cpu) || !has(self.limits.cpu) ||
+                            !isQuantity(string(self.requests.cpu)) || !isQuantity(string(self.limits.cpu)) ||
+                            !quantity(string(self.requests.cpu)).isGreaterThan(quantity(string(self.limits.cpu)))
+                          fieldPath: .requests.cpu
+                          message: requests.cpu must not exceed limits.cpu.
+                        - rule: >-
+                            !has(self.requests.memory) || !has(self.limits.memory) ||
+                            !isQuantity(string(self.requests.memory)) || !isQuantity(string(self.limits.memory)) ||
+                            !quantity(string(self.requests.memory)).isGreaterThan(quantity(string(self.limits.memory)))
+                          fieldPath: .requests.memory
+                          message: requests.memory must not exceed limits.memory.
+                      properties:
+                        requests: &computeQuantities
+                          type: object
+                          default: {}
+                          properties:
+                            cpu:
+                              description: CPU cores or millicores, e.g. "2", "0.5" or 500m.
+                              x-kubernetes-int-or-string: true
+                              maxLength: 64
+                              x-kubernetes-validations:
+                                - rule: isQuantity(string(self)) && !quantity(string(self)).isLessThan(quantity('1m'))
+                                  message: Use a CPU quantity of at least 1m.
+                            memory:
+                              description: Memory in bytes or Kubernetes units, e.g. 512Mi or 4Gi.
+                              x-kubernetes-int-or-string: true
+                              maxLength: 64
+                              x-kubernetes-validations:
+                                - rule: isQuantity(string(self)) && !quantity(string(self)).isLessThan(quantity('1'))
+                                  message: Use a memory quantity of at least one byte.
+                        limits: *computeQuantities
                     config:
                       description: Native coordinator TOML settings as nested YAML. Omit secrets.
                       type: object
@@ -75,6 +114,16 @@ spec:
                   type: object
                   required: [replicas]
                   x-kubernetes-validations:
+                    - rule: >-
+                        !has(self.resources.requests.memory) || !isQuantity(string(self.resources.requests.memory)) ||
+                        quantity(string(self.resources.requests.memory)).isGreaterThan(quantity(self.memoryCapacity))
+                      fieldPath: .resources.requests.memory
+                      message: Worker resources.requests.memory must exceed memoryCapacity.
+                    - rule: >-
+                        !has(self.resources.limits.memory) || !isQuantity(string(self.resources.limits.memory)) ||
+                        quantity(string(self.resources.limits.memory)).isGreaterThan(quantity(self.memoryCapacity))
+                      fieldPath: .resources.limits.memory
+                      message: Worker resources.limits.memory must exceed memoryCapacity.
                     - rule: "!has(self.config.localfile_store) || self.storage == 'MEMORY_LOCALFILE'"
                       message: Worker config.localfile_store requires MEMORY_LOCALFILE storage.
                     - rule: "!has(self.disks) || self.storage == 'MEMORY_LOCALFILE'"
@@ -82,6 +131,7 @@ spec:
                     - rule: "has(self.disks) == has(oldSelf.disks) && (!has(self.disks) || self.disks == oldSelf.disks)"
                       message: Worker disks are immutable. Create a new cluster to change mounts.
                   properties:
+                    resources: *computeResources
                     config:
                       description: Native worker TOML settings as nested YAML. Omit secrets.
                       type: object
