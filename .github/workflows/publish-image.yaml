@@ -1,0 +1,232 @@
+name: Publish Riffle images
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*.*.*"]
+  pull_request:
+    types: [labeled, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERIFY_INDEX: >-
+    .annotations["org.opencontainers.image.revision"] == $sha and
+    ([.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"])
+
+# Serialize retries of the same revision without cancelling builds of other commits.
+concurrency:
+  group: publish-images-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]' &&
+       ((github.event.action == 'labeled' && github.event.label.name == 'publish-image') ||
+        (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'publish-image'))))
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: read
+    outputs:
+      revision: ${{ steps.meta.outputs.revision }}
+      registry: ${{ steps.meta.outputs.registry }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - name: Resolve the exact source revision and tag
+        id: meta
+        env:
+          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          short=${REVISION:0:12}
+          tag="sha-$short"
+          version=
+          if [[ -n "$PR_NUMBER" ]]; then
+            tag="pr-$PR_NUMBER-$short"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+            [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9_.-]+)?$ ]] || exit 1
+          fi
+          echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip published images and refuse tag collisions
+        id: plan
+        env:
+          REGISTRY: ${{ steps.meta.outputs.registry }}
+          REVISION: ${{ steps.meta.outputs.revision }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          images='[]'
+          for name in riffle riffle-operator; do
+            ref="$REGISTRY/$name:$TAG"
+            if docker buildx imagetools inspect --raw "$ref" > index.json 2> inspect.err; then
+              jq -e --arg sha "$REVISION" "$VERIFY_INDEX" index.json >/dev/null ||
+                { echo "::error::Refusing to overwrite $ref"; exit 1; }
+              echo "Already published: $ref" >> "$GITHUB_STEP_SUMMARY"
+            # A package that has never been published may deny pull access.
+            # Only upload digests until the final job can recheck the tag.
+            elif grep -Eiq 'not found|manifest unknown|name unknown|404|403 Forbidden' inspect.err; then
+              images=$(jq -c --arg name "$name" '. + [$name]' <<< "$images")
+            else
+              cat inspect.err >&2
+              exit 1
+            fi
+          done
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.images != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.plan.outputs.registry }}/${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.plan.outputs.revision }}
+          persist-credentials: false
+
+      # Build in the same Debian release as the runtime. No registry token or
+      # Docker socket is mounted. The existing Dockerfile accepts a binaries context.
+      - name: Compile release binaries
+        if: matrix.image == 'riffle'
+        run: |
+          mkdir -p "$RUNNER_TEMP/binaries"
+          docker run --rm --workdir /src \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/binaries,dst=/out" \
+            --env CARGO_TARGET_DIR=/target rust:1.89-bookworm bash -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+              git config --global --add safe.directory /src
+              cargo build --locked --release -p riffle-server -p riffle-coordinator \
+                --no-default-features --features riffle-server/logforth,riffle-coordinator/logforth --bins
+              install /target/release/riffle-server /target/release/riffle-coordinator /out/
+            '
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest only
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ${{ matrix.image == 'riffle' && 'riffle-operator/Dockerfile.riffle' || 'riffle-operator/Dockerfile' }}
+          build-contexts: ${{ matrix.image == 'riffle' && format('binaries={0}/binaries', runner.temp) || '' }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.plan.outputs.revision }}
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=${{ matrix.image }}-${{ matrix.arch }}
+
+      - name: Record the platform digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "$DIGEST" > "$RUNNER_TEMP/digests/${{ matrix.image }}-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  publish:
+    needs: [plan, build]
+    # A version tag can reuse an already published master commit without a rebuild.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.build.result == 'success' ||
+       (needs.build.result == 'skipped' && needs.plan.outputs.version != ''))
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        if: needs.build.result == 'success'
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish and verify multi-platform indexes
+        env:
+          IMAGES: ${{ needs.plan.outputs.images }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          REGISTRY: ${{ needs.plan.outputs.registry }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REVISION: ${{ needs.plan.outputs.revision }}
+        run: |
+          # Recheck after the build: a retry or a parallel release may have won.
+          publish_index() {
+            local target=$1
+            shift
+            if ! docker buildx imagetools inspect --raw "$target" > index.json 2> inspect.err; then
+              grep -Eiq 'not found|manifest unknown|name unknown|404' inspect.err ||
+                { cat inspect.err >&2; exit 1; }
+              docker buildx imagetools create --tag "$target" "$@"
+              docker buildx imagetools inspect --raw "$target" > index.json
+            fi
+            jq -e --arg sha "$REVISION" "$VERIFY_INDEX" index.json >/dev/null ||
+              { echo "::error::Unexpected revision or platforms at $target"; exit 1; }
+            echo "Verified: $target (linux/amd64, linux/arm64)" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          for name in riffle riffle-operator; do
+            image="$REGISTRY/$name"
+            if jq -e --arg name "$name" 'index($name) != null' <<< "$IMAGES" >/dev/null; then
+              refs=()
+              for arch in amd64 arm64; do
+                digest=$(cat "digests/$name-$arch")
+                [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+                refs+=("$image@$digest")
+              done
+              publish_index "$image:$TAG" \
+                --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+                --annotation "index:org.opencontainers.image.revision=$REVISION" "${refs[@]}"
+            fi
+            if [[ -n "$VERSION" ]]; then
+              publish_index "$image:$VERSION" "$image:$TAG"
+            fi
+          done
