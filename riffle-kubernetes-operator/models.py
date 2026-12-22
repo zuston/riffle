@@ -323,6 +323,12 @@ class ReadyCondition(TypedDict):
     lastTransitionTime: str
 
 
+class ClusterDisplay(TypedDict):
+    coordinators: str
+    workers: str
+    registered: str
+
+
 class ClusterStatus(TypedDict):
     observedGeneration: int
     phase: Literal["Ready", "Degraded", "Pending", "Blocked"]
@@ -332,4 +338,5 @@ class ClusterStatus(TypedDict):
     replicas: int
     readyReplicas: int
     registeredReplicas: int
+    display: ClusterDisplay
     conditions: list[ReadyCondition]

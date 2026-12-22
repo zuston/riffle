@@ -10,6 +10,22 @@ primary node where Minikube's local `standard` provisioner creates its
 directories. Remove that Minikube-specific selector for a CSI StorageClass.
 Coordinator placement stays independent of Worker storage.
 
+## Reading cluster progress
+
+`kubectl get rifflecluster -n riffle-system` shows progress against the desired
+replica counts. For example, during Worker scale-out you might see
+
+```text
+NAME   PHASE     COORDINATORS   WORKERS   REGISTERED   AGE
+demo   Pending   2/2            7/10      5/10         30m
+```
+
+The columns show ready coordinator listeners, ready Worker Pods, and the
+largest number of current Workers registered on any single coordinator.
+The coordinator count stays independent of Worker registration progress.
+`AGE` is the age of the RiffleCluster resource. The operator writes the three
+ratios under `status.display`. Use the existing numeric status fields for automation.
+
 ## Placement and client configuration
 
 Each new cluster defaults to `spec.coordinator.replicas: 2`. Both Pods must

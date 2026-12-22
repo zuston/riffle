@@ -30,7 +30,14 @@ trap cleanup EXIT
 wait_ready() {
     riffle_kubectl wait --for="jsonpath={.status.registeredReplicas}=$1" "rifflecluster/$name" --timeout=120s
     riffle_kubectl wait --for=condition=Ready "rifflecluster/$name" --timeout=60s
-    riffle_kubectl get rifflecluster "$name"
+    local table
+    table=$(riffle_kubectl get rifflecluster "$name")
+    echo "$table"
+    awk -v name="$name" -v workers="$1/$1" '
+        NR == 1 { $1=$1; if ($0 != "NAME PHASE COORDINATORS WORKERS REGISTERED AGE") exit 1 }
+        NR == 2 { if ($1 != name || $3 != "2/2" || $4 != workers || $5 != workers || !$6) exit 1 }
+        END { if (NR != 2) exit 1 }
+    ' <<< "$table"
 }
 wait_ready 1
 first_uid=$(riffle_kubectl get pod "$name-worker-0" -o jsonpath='{.metadata.uid}')

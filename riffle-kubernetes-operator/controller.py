@@ -164,6 +164,8 @@ class Observation:
     replicas: int = 0
     endpoints: list[str] = field(default_factory=list)
     available: int = 0
+    ready_coordinators: int = 0
+    desired_workers: int | None = None
 
 
 def status_for(
@@ -181,6 +183,10 @@ def status_for(
     transition = datetime.now(UTC).isoformat(timespec="seconds")
     if old and old["status"] == value:
         transition = old["lastTransitionTime"]
+
+    def progress(current: int, desired: int | None) -> str:
+        return f"{current}/{desired}" if desired else "-"
+
     return {
         "observedGeneration": meta.generation,
         "phase": phase,
@@ -190,6 +196,11 @@ def status_for(
         "replicas": result.replicas,
         "readyReplicas": result.ready,
         "registeredReplicas": result.registered,
+        "display": {
+            "coordinators": progress(result.ready_coordinators, len(result.endpoints)),
+            "workers": progress(result.ready, result.desired_workers),
+            "registered": progress(result.registered, result.desired_workers),
+        },
         "conditions": [
             {
                 "type": "Ready",
@@ -229,18 +240,27 @@ async def sync_cluster(
             continue
         # Gate cold start only. A failed coordinator must not hide the health
         # of an existing Worker fleet or prevent probing the surviving peer.
-        if not obj.status or obj.status.readyReplicas != len(endpoints):
+        ready_coordinators = (obj.status.readyReplicas or 0) if obj.status else 0
+        if ready_coordinators != len(endpoints):
             existing = await get_or_none(client, StatefulSet, f"{name}-worker", namespace)
             if existing is None:
                 async for pod in client.list(
                     Pod, namespace=namespace, labels={**labels(name, "coordinator")}
                 ):
                     if failure := scheduling_failure(pod):
-                        return Observation("Unschedulable", failure, endpoints=endpoints)
+                        return Observation(
+                            "Unschedulable",
+                            failure,
+                            endpoints=endpoints,
+                            ready_coordinators=ready_coordinators,
+                            desired_workers=desired,
+                        )
                 return Observation(
                     "StartingCoordinator",
                     "Waiting for all coordinator gRPC listeners",
                     endpoints=endpoints,
+                    ready_coordinators=ready_coordinators,
+                    desired_workers=desired,
                 )
     if not worker_uid:
         raise Blocked("Worker StatefulSet missing UID")
@@ -287,6 +307,9 @@ async def observe_workers(
             replicas=replicas,
             endpoints=endpoints,
             available=available,
+            # A responsive coordinator stays up while new Workers register.
+            ready_coordinators=sum(result is not None for result in results),
+            desired_workers=desired,
         )
 
     if ready == replicas == desired and available:
