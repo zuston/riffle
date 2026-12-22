@@ -11,7 +11,14 @@ from lightkube.models.meta_v1 import LabelSelector, ObjectMeta
 from lightkube.resources.apps_v1 import Deployment, StatefulSet
 from lightkube.resources.core_v1 import ConfigMap, Service
 
-from models import ClusterMetadata, ClusterSpec, EphemeralDisk, NativeConfig, WorkerSpec
+from models import (
+    ClusterMetadata,
+    ClusterSpec,
+    ComponentSpec,
+    EphemeralDisk,
+    NativeConfig,
+    WorkerSpec,
+)
 
 type ManagedResource = ConfigMap | Service | Deployment | StatefulSet
 type Component = Literal["worker", "coordinator"]
@@ -157,6 +164,43 @@ def mount_worker_storage(pod: core.PodSpec, worker: WorkerSpec) -> None:
     )
 
 
+def apply_scheduling(pod: core.PodSpec, component: ComponentSpec, selector: LabelSelector) -> None:
+    """Keep placement rules local to the cluster, component and Pod namespace."""
+    if component.node_selector:
+        pod.nodeSelector = component.node_selector
+    if component.tolerations:
+        pod.tolerations = [
+            core.Toleration(
+                key=t.key or None,
+                operator=t.operator,
+                value=t.value or None,
+                effect=t.effect or None,
+                tolerationSeconds=t.toleration_seconds,
+            )
+            for t in component.tolerations
+        ]
+    if component.pod_anti_affinity != "disabled":
+        term = core.PodAffinityTerm(topologyKey="kubernetes.io/hostname", labelSelector=selector)
+        if component.pod_anti_affinity == "required":
+            anti = core.PodAntiAffinity(requiredDuringSchedulingIgnoredDuringExecution=[term])
+        else:
+            preferred = core.WeightedPodAffinityTerm(weight=100, podAffinityTerm=term)
+            anti = core.PodAntiAffinity(preferredDuringSchedulingIgnoredDuringExecution=[preferred])
+        pod.affinity = core.Affinity(podAntiAffinity=anti)
+    if component.topology_spread_constraints:
+        pod.topologySpreadConstraints = [
+            core.TopologySpreadConstraint(
+                topologyKey=c.topology_key,
+                maxSkew=c.max_skew,
+                whenUnsatisfiable=c.when_unsatisfiable,
+                minDomains=c.min_domains,
+                labelSelector=selector,
+                nodeTaintsPolicy="Honor",
+            )
+            for c in component.topology_spread_constraints
+        ]
+
+
 def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.PodTemplateSpec:
     is_worker = component == "worker"
     ports = {"grpc": COORDINATOR_PORT, "http": COORDINATOR_HTTP_PORT}
@@ -165,7 +209,8 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
         ports = {"grpc": WORKER_PORT, "http": HTTP_PORT, "urpc": URPC_PORT}
         default_memory = spec.worker.default_memory_request
 
-    compute = spec.worker.resources if is_worker else spec.coordinator.resources
+    component_spec = spec.worker if is_worker else spec.coordinator
+    compute = component_spec.resources
     # Mirror Kubernetes per resource: a limit implies a matching request unless specified.
     requests = {"cpu": "100m", "memory": default_memory, **compute.limits, **compute.requests}
     container = core.Container(
@@ -196,6 +241,7 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
             core.Volume(name="config", configMap=core.ConfigMapVolumeSource(name=f"{name}-config"))
         ],
     )
+    apply_scheduling(pod, component_spec, LabelSelector(matchLabels=labels(name, component)))
     if is_worker:
         container.env = [
             field_env("WORKER_IP", "status.podIP"),
