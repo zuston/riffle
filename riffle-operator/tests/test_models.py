@@ -4,7 +4,7 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from models import ClusterSpec, EphemeralDisk, WorkerSpec
+from models import ClusterSpec, CoordinatorSpec, EphemeralDisk, WorkerSpec
 
 
 class ModelTests(unittest.TestCase):
@@ -31,6 +31,47 @@ class ModelTests(unittest.TestCase):
                 WorkerSpec.model_validate({"replicas": 2, **field})
         with self.assertRaises(ValidationError):
             ClusterSpec.model_validate({"image": "test", "worker": {"replicas": 1}, "typo": 0})
+
+    def test_config_protection_matches_crd(self) -> None:
+        crd = yaml.safe_load(Path("deploy/crd.yaml").read_text())
+        root = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
+        components = root["properties"]["spec"]["properties"]
+        for name, model in (("worker", WorkerSpec), ("coordinator", CoordinatorSpec)):
+            schema = components[name]["properties"]["config"]
+            for path in model.protected:
+                with self.subTest(component=name, path=path):
+                    key, _, child = path.partition(".")
+                    field = schema["properties"][key]
+                    config: dict[str, object] = {key: False}
+                    if child:
+                        field = field["properties"][child]
+                        config = {key: {child: False}}
+                    self.assertEqual(field["x-kubernetes-validations"][0]["rule"], "false")
+                    self.assertEqual(schema["properties"][path], field)
+                    for override in (config, {path: None}):
+                        spec = {"replicas": 1} if name == "worker" else {}
+                        with self.assertRaisesRegex(ValidationError, "protected"):
+                            model.model_validate({**spec, "config": override})
+
+    def test_invalid_native_config(self) -> None:
+        for invalid in (
+            None,
+            ["a"],
+            {"key": None},
+            {"nested": {"list": [None]}},
+            {"value": float("inf")},
+            {"value": float("nan")},
+            {3: "invalid key"},
+        ):
+            with self.subTest(value=invalid), self.assertRaises(ValidationError):
+                CoordinatorSpec.model_validate({"config": invalid})
+        for key in ("runtime_config", "urpc_config", "memory_store", "localfile_store"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValidationError, "nested object"):
+                WorkerSpec.model_validate({"replicas": 1, "config": {key: []}})
+        with self.assertRaisesRegex(ValidationError, "MEMORY_LOCALFILE"):
+            WorkerSpec.model_validate(
+                {"replicas": 1, "storage": "MEMORY", "config": {"localfile_store": {}}}
+            )
 
     def test_invalid_disks(self) -> None:
         host = {"type": "hostPath", "path": "/data1/riffle"}

@@ -6,7 +6,7 @@ MINIKUBE := minikube -p $(PROFILE)
 PYTHON := .venv/bin/python
 
 .NOTPARALLEL:
-.PHONY: up start images runtime operator install reload demo hostpath spill ephemeral test-ephemeral status check smoke dev lint test stop
+.PHONY: up start images runtime operator install reload demo hostpath spill ephemeral test-ephemeral test-config status check smoke dev lint test stop
 
 up: start images install demo
 
@@ -65,6 +65,9 @@ ephemeral:
 
 test-ephemeral:
 	bash tests/ephemeral.sh
+
+test-config:
+	bash tests/config.sh
 
 status:
 	$(KUBECTL) get riffleclusters,pods,services

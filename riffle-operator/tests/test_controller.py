@@ -61,6 +61,48 @@ class RenderTests(unittest.TestCase):
         for manifest in rendered:
             self.assertEqual(manifest["metadata"]["namespace"], "test")
 
+    def test_native_config_overrides_preserve_generated_siblings(self) -> None:
+        meta, spec = cluster("config")
+        manifest = next(resources(meta, spec))
+        assert isinstance(manifest, ConfigMap) and manifest.data
+        coordinator = tomllib.loads(manifest.data["coordinator.toml"])
+        self.assertEqual(coordinator["grpc_port"], 21000)
+        self.assertEqual(coordinator["http_port"], 20020)
+        self.assertEqual(coordinator["max_assignment_servers"], 1)
+        worker = tomllib.loads(manifest.data["worker.toml"])
+        self.assertEqual(worker["runtime_config"]["read_thread_num"], 4)
+        self.assertEqual(worker["runtime_config"]["http_thread_num"], 1)
+        self.assertEqual(worker["memory_store"]["capacity"], "128M")
+        self.assertEqual(worker["memory_store"]["buffer_ticket_timeout_sec"], 90)
+        self.assertEqual(worker["localfile_store"]["data_paths"], ["/data/riffle"])
+        self.assertEqual(worker["localfile_store"]["write_concurrency_per_disk"], 6)
+        self.assertEqual(worker["hybrid_store"]["memory_spill_high_watermark"], 0.77)
+        self.assertEqual(worker["tags"], ["native-config"])
+        self.assertNotIn("max_assignment_servers", worker)
+        self.assertNotIn("tags", coordinator)
+
+    def test_unknown_native_options_and_special_characters_round_trip(self) -> None:
+        meta, _ = cluster()
+        options = {
+            "new_table": {
+                "custom.key": 'quoted"\ngrpc_port = 0\n[localfile_store]\ndata_paths = ["/"]',
+                "rules": [{"labels": ["α", "β"], "enabled": True, "weight": 0.25}],
+            }
+        }
+        spec = ClusterSpec.model_validate(
+            {
+                "image": "test",
+                "worker": {"replicas": 1, "config": options},
+                "coordinator": {"config": options},
+            }
+        )
+        manifest = next(resources(meta, spec))
+        assert isinstance(manifest, ConfigMap) and manifest.data
+        for component, port in (("worker", 21100), ("coordinator", 21000)):
+            config = tomllib.loads(manifest.data[f"{component}.toml"])
+            self.assertEqual(config["grpc_port"], port)
+            self.assertEqual(config["new_table"], options["new_table"])
+
     def test_memory_only(self) -> None:
         meta, spec = cluster()
         spec.worker.storage = "MEMORY"
@@ -219,6 +261,21 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Blocked, "shrink"):
             await ensure(client, meta, manifest)
         client.apply.assert_not_awaited()
+
+    async def test_config_protection_before_any_child_writes(self) -> None:
+        meta, _ = cluster()
+        for component, config, path in (
+            ("worker", {"localfile_store": {"data_paths": ["/"]}}, "localfile_store.data_paths"),
+            ("coordinator", {"http_port": 20020}, "http_port"),
+        ):
+            client = AsyncMock()
+            raw = {"image": "test", "worker": {"replicas": 1}, "coordinator": {}}
+            raw[component] = {**raw[component], "config": config}
+            result = await reconcile_spec(client, meta, raw, logging.getLogger("test"))
+            self.assertEqual(result.reason, "Blocked")
+            self.assertIn(f"spec.{component}.config", result.message)
+            self.assertIn(path, result.message)
+            self.assertFalse(client.mock_calls)
 
     async def test_invalid_spec_is_blocked_before_any_child_writes(self) -> None:
         meta, _ = cluster()

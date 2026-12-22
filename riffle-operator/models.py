@@ -1,9 +1,9 @@
 """Validate the RiffleCluster fields used by the controller before writing child resources."""
 
 import re
-from typing import Annotated, Literal, Self, TypedDict
+from typing import Annotated, ClassVar, Literal, Self, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator, model_validator
 
 
 class ClusterMetadata(BaseModel):
@@ -49,7 +49,53 @@ class EphemeralDisk(SpecModel):
 type Disk = Annotated[HostPathDisk | EphemeralDisk, Field(discriminator="type")]
 
 
-class WorkerSpec(SpecModel):
+# Keep the structure typed without duplicating the native Riffle configuration schema.
+type ConfigValue = str | bool | int | FiniteFloat | list[ConfigValue] | dict[str, ConfigValue]
+type NativeConfig = dict[str, ConfigValue]
+
+
+class ComponentSpec(SpecModel):
+    config: NativeConfig = Field(default_factory=dict)
+    protected: ClassVar[frozenset[str]] = frozenset({"grpc_port", "http_port"})
+    tables: ClassVar[frozenset[str]] = frozenset()
+
+    @field_validator("config", mode="before")
+    @classmethod
+    def check_protected(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        for table in cls.tables:
+            if table in value and not isinstance(value[table], dict):
+                raise ValueError(f"{table} must be a nested object")
+        # Also reject a literal dotted key, which a TOML writer would otherwise quote.
+        for path in cls.protected:
+            table, _, child = path.partition(".")
+            nested = value.get(table)
+            if path in value or (child and isinstance(nested, dict) and child in nested):
+                raise ValueError(f"{path} is protected by the operator")
+        return value
+
+
+class CoordinatorSpec(ComponentSpec):
+    """The coordinator reserves only its service ports."""
+
+
+class WorkerSpec(ComponentSpec):
+    protected: ClassVar[frozenset[str]] = ComponentSpec.protected | {
+        "urpc_port",
+        "coordinator_quorum",
+        "store_type",
+        "memory_store.capacity",
+        "localfile_store.data_paths",
+        "localfile_store.launch_purge_enable",
+        "fallback_random_ports_enable",
+        "conf_reload_enable",
+        "config_path",
+    }
+    tables: ClassVar[frozenset[str]] = frozenset(
+        {"memory_store", "localfile_store", "runtime_config", "urpc_config"}
+    )
+
     replicas: int = Field(ge=1, le=1000)
     memory_capacity: str = Field(
         default="128M", alias="memoryCapacity", pattern=r"^[1-9][0-9]{0,4}[MG]$"
@@ -59,6 +105,8 @@ class WorkerSpec(SpecModel):
 
     @model_validator(mode="after")
     def check_disks(self) -> Self:
+        if self.storage == "MEMORY" and "localfile_store" in self.config:
+            raise ValueError("config.localfile_store requires MEMORY_LOCALFILE storage")
         if self.disks is not None:
             if self.storage != "MEMORY_LOCALFILE":
                 raise ValueError("disks require MEMORY_LOCALFILE storage")
@@ -70,6 +118,7 @@ class WorkerSpec(SpecModel):
 
 class ClusterSpec(SpecModel):
     image: str = Field(min_length=1)
+    coordinator: CoordinatorSpec = Field(default_factory=CoordinatorSpec)
     worker: WorkerSpec
 
 
