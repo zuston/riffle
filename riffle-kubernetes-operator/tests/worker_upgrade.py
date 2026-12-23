@@ -1,0 +1,268 @@
+"""Live Worker upgrade test. Run against a test namespace with the operator installed."""
+
+import argparse
+import json
+import subprocess
+import time
+import tomllib
+import zlib
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager
+
+import grpc
+
+import uniffle_pb2 as rss
+from uniffle_pb2_grpc import CoordinatorServerStub, ShuffleServerStub
+
+
+class Application:
+    def __init__(self, channel: grpc.Channel, app: str) -> None:
+        self.stub = ShuffleServerStub(channel)
+        self.app = app
+        response = self.stub.registerShuffle(
+            rss.ShuffleRegisterRequest(appId=app, shuffleId=1), timeout=5
+        )
+        assert response.status == rss.SUCCESS, response
+        self.blocks: list[bytes] = []
+        self.write()
+
+    def write(self) -> None:
+        index = len(self.blocks) + 1
+        data = f"{self.app}-block-{index}".encode() * 1024
+        ticket = self.stub.requireBuffer(
+            rss.RequireBufferRequest(
+                appId=self.app, shuffleId=1, partitionIds=[0], requireSize=len(data)
+            ),
+            timeout=5,
+        )
+        assert ticket.status == rss.SUCCESS, ticket
+        block = rss.ShuffleBlock(
+            blockId=index,
+            data=data,
+            length=len(data),
+            uncompressLength=len(data),
+            crc=zlib.crc32(data),
+        )
+        response = self.stub.sendShuffleData(
+            rss.SendShuffleDataRequest(
+                appId=self.app,
+                shuffleId=1,
+                requireBufferId=ticket.requireBufferId,
+                timestamp=int(time.time() * 1000),
+                shuffleData=[rss.ShuffleData(partitionId=0, block=[block])],
+            ),
+            timeout=5,
+        )
+        assert response.status == rss.SUCCESS, response
+        self.blocks.append(data)
+        self.read()
+
+    def read(self) -> None:
+        heartbeat = self.stub.appHeartbeat(rss.AppHeartBeatRequest(appId=self.app), timeout=5)
+        assert heartbeat.status == rss.SUCCESS, heartbeat
+        response = self.stub.getMemoryShuffleData(
+            rss.GetMemoryShuffleDataRequest(
+                appId=self.app,
+                shuffleId=1,
+                partitionId=0,
+                lastBlockId=-1,
+                readBufferSize=1 << 20,
+                timestamp=int(time.time() * 1000),
+            ),
+            timeout=5,
+        )
+        assert response.status == rss.SUCCESS, response.retMsg
+        assert response.data == b"".join(self.blocks), self.app
+
+    def unregister(self) -> None:
+        response = self.stub.unregisterShuffleByAppId(
+            rss.ShuffleUnregisterByAppIdRequest(appId=self.app), timeout=5
+        )
+        assert response.status == rss.SUCCESS, response
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--context", required=True)
+    parser.add_argument("--namespace", required=True)
+    parser.add_argument("--image", required=True)
+    parser.add_argument(
+        "--restart-operator",
+        action="store_true",
+        help="Restart the namespace's riffle-operator during drain. Use in an isolated test cluster only.",
+    )
+    args = parser.parse_args()
+    kubectl = ["kubectl", "--context", args.context, "-n", args.namespace]
+
+    def kube(*cmd: str, body: dict | None = None) -> str:
+        return subprocess.check_output(
+            [*kubectl, *cmd], text=True, input=json.dumps(body) if body else None, timeout=30
+        )
+
+    @contextmanager
+    def forward(pod: str, port: int) -> Generator[grpc.Channel]:
+        with subprocess.Popen(
+            [*kubectl, "port-forward", "--address=127.0.0.1", pod, f":{port}"],
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            try:
+                assert proc.stdout
+                endpoint = proc.stdout.readline().split()[2]
+                with grpc.insecure_channel(endpoint) as channel:
+                    yield channel
+            finally:
+                proc.terminate()
+
+    name = kube(
+        "create",
+        "-f",
+        "-",
+        "-o",
+        "jsonpath={.metadata.name}",
+        body={
+            "apiVersion": "riffle.io/v1alpha1",
+            "kind": "RiffleCluster",
+            "metadata": {"generateName": "upgrade-"},
+            "spec": {
+                "coordinator": {"image": args.image},
+                "worker": {
+                    "replicas": 2,
+                    "image": args.image,
+                    "upgrade": {"decommissionStablePeriod": "6s"},
+                },
+            },
+        },
+    )
+    print(f"Created {name}", flush=True)
+    cluster = f"rifflecluster/{name}"
+    apps: list[Application] = []
+
+    def wait(condition: Callable[[dict], bool]) -> dict:
+        deadline = time.monotonic() + 180
+        last = None
+        status: dict = {}
+        while time.monotonic() < deadline:
+            for app in apps:
+                app.read()
+            cr = json.loads(kube("get", cluster, "-o", "json"))
+            status = cr.get("status", {})
+            upgrade = status.get("upgrade", {})
+            info = (
+                status.get("phase"),
+                upgrade.get("direction"),
+                upgrade.get("phase"),
+                upgrade.get("remainingAppRegistrations"),
+            )
+            if info != last:
+                print(info, flush=True)
+                last = info
+            if status.get("observedGeneration") == cr["metadata"]["generation"] and condition(
+                status
+            ):
+                return status
+            time.sleep(1)
+        raise TimeoutError(status)
+
+    def change(config: dict) -> None:
+        kube(
+            "patch",
+            cluster,
+            "--type=json",
+            "-p",
+            json.dumps([{"op": "replace", "path": "/spec/worker/config", "value": config}]),
+        )
+
+    def rollback(revision: int) -> None:
+        snapshot = json.loads(
+            kube("get", f"controllerrevision/{name}-worker-r{revision}", "-o", "json")
+        )
+        change(snapshot["data"]["worker"].get("config", {}))
+
+    def draining(status: dict, direction: str) -> bool:
+        upgrade = status.get("upgrade", {})
+        return (
+            upgrade.get("direction") == direction
+            and upgrade["phase"] == "Decommissioning"
+            and upgrade.get("remainingAppRegistrations") == 1
+            and upgrade["decommissionedWorkers"] == 1
+        )
+
+    def check_assignments(pod_prefix: str) -> None:
+        expected = {
+            kube("get", "pod", f"{pod_prefix}-{i}", "-o", "jsonpath={.status.podIP}")
+            for i in range(2)
+        }
+        for peer in peers:
+            response = peer.getShuffleAssignments(
+                rss.GetShuffleServerRequest(
+                    applicationId="assignment-check",
+                    shuffleId=2,
+                    partitionNum=8,
+                    partitionNumPerRange=1,
+                    dataReplica=1,
+                    assignmentShuffleServerNumber=2,
+                ),
+                timeout=5,
+            )
+            assert response.status == rss.SUCCESS, response
+            actual = {s.ip for a in response.assignments for s in a.server}
+            assert actual == expected, (actual, expected)
+        print(f"Both Coordinators assigned only {pod_prefix}", flush=True)
+
+    def check_config(pod: str, expected: int) -> None:
+        config = kube("exec", pod, "-c", "worker", "--", "cat", "/etc/riffle/worker.toml")
+        assert tomllib.loads(config)["runtime_config"]["read_thread_num"] == expected
+
+    old, new = f"{name}-worker", f"{name}-worker-r2"
+    config = {"runtime_config": {"read_thread_num": 4}}
+    with ExitStack() as stack:
+        wait(lambda s: s["phase"] == "Ready")
+        peers = [
+            CoordinatorServerStub(stack.enter_context(forward(f"{name}-coordinator-{i}", 21000)))
+            for i in range(2)
+        ]
+        check_assignments(old)
+        first = Application(stack.enter_context(forward(f"{old}-0", 21100)), "before-upgrade")
+        apps.append(first)
+        change(config)
+        status = wait(lambda s: draining(s, "Forward"))
+        assert status["upgrade"]["fromImage"] == status["upgrade"]["toImage"]
+        assert status["upgrade"]["fromHash"] != status["upgrade"]["toHash"]
+        check_assignments(new)
+        check_config(f"{old}-0", 2)
+        check_config(f"{new}-0", 4)
+        if args.restart_operator:
+            kube("rollout", "restart", "deployment/riffle-operator")
+            kube("rollout", "status", "deployment/riffle-operator", "--timeout=25s")
+            print("Operator restarted while the first Worker still held application data")
+        first.write()
+        second = Application(stack.enter_context(forward(f"{new}-0", 21100)), "during-upgrade")
+        apps.append(second)
+        rollback(1)
+        reverted = wait(lambda s: draining(s, "Rollback"))
+        assert reverted["upgrade"]["toUid"] == status["upgrade"]["fromUid"]
+        assert reverted["upgrade"]["fromUid"] == status["upgrade"]["toUid"]
+        check_assignments(old)
+        first.write()
+        second.write()
+        print("Both applications appended data and verified all blocks during rollback", flush=True)
+        second.unregister()
+        apps.remove(second)
+        result = wait(lambda s: s["phase"] == "Ready")
+        assert result["worker"] == {"currentRevision": 1, "lastAllocatedRevision": 2}
+        assert not kube("get", "sts", new, "--ignore-not-found")
+        assert not kube("get", "configmap", f"{name}-worker-config-r2", "--ignore-not-found")
+        first.write()
+        first.unregister()
+        apps.clear()
+        change(config)
+        result = wait(lambda s: s["phase"] == "Ready")
+        assert result["worker"]["currentRevision"] == 3
+        check_config(f"{old}-r3-0", 4)
+        check_assignments(f"{old}-r3")
+    print(kube("delete", cluster))
+
+
+if __name__ == "__main__":
+    main()

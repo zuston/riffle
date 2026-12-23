@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import tomllib
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal
@@ -15,20 +16,24 @@ from lightkube import ApiError, AsyncClient
 from lightkube.core.resource import NamespacedResource
 from lightkube.generic_resource import create_namespaced_resource
 from lightkube.models.meta_v1 import OwnerReference
-from lightkube.resources.apps_v1 import Deployment, StatefulSet
-from lightkube.resources.core_v1 import Pod
-from lightkube.types import CascadeType
+from lightkube.resources.apps_v1 import ControllerRevision, Deployment, StatefulSet
+from lightkube.resources.core_v1 import ConfigMap, Pod
+from lightkube.types import CascadeType, PatchType
 from pydantic import ValidationError
 
-from models import ClusterMetadata, ClusterSpec, ClusterStatus, HostPathDisk
+from models import ClusterMetadata, ClusterSpec, ClusterStatus, HostPathDisk, WorkerVersions
 from resources import (
     COORDINATOR_PORT,
     REVISION,
+    SPEC_HASH,
     ManagedResource,
     coordinator_endpoints,
     coordinator_pod_hosts,
     labels,
+    pod_template,
     resources,
+    worker_config,
+    worker_hash,
 )
 from uniffle_pb2_grpc import CoordinatorServerStub
 from upgrade import (
@@ -39,8 +44,9 @@ from upgrade import (
     Revision,
     advance,
     batch,
+    never_started,
+    plan_revision,
     ready_fleet,
-    select_revision,
     worker_id,
 )
 
@@ -106,17 +112,55 @@ async def ensure(
         raise Blocked(f"{kind.__name__}/{meta.name} belongs to another owner")
     if current.metadata.deletionTimestamp:
         raise Blocked(f"{kind.__name__}/{meta.name} is terminating")
+    if isinstance(current, ControllerRevision) and isinstance(desired, ControllerRevision):
+        if current.revision != desired.revision or (current.metadata.annotations or {}).get(
+            SPEC_HASH
+        ) != (meta.annotations or {}).get(SPEC_HASH):
+            raise Blocked(f"Refusing to overwrite ControllerRevision/{meta.name}")
+        return current
+    if isinstance(current, ConfigMap) and isinstance(desired, ConfigMap) and desired.immutable:
+        live_config = (current.data or {}).get("worker.toml")
+        if (
+            not current.immutable
+            or not live_config
+            or not desired.data
+            or (current.metadata.annotations or {}).get(SPEC_HASH)
+            != (meta.annotations or {}).get(SPEC_HASH)
+            or tomllib.loads(live_config) != tomllib.loads(desired.data["worker.toml"])
+        ):
+            raise Blocked(f"Refusing to overwrite Worker ConfigMap/{meta.name}")
+        return current
     if isinstance(current, StatefulSet) and isinstance(desired, StatefulSet):
         if (current.spec.replicas or 0) > (desired.spec.replicas or 0):
             raise Blocked(f"Refusing to shrink StatefulSet/{meta.name} in place")
-        if REVISION in (meta.labels or {}) and (
-            (current.metadata.labels or {}).get(REVISION) != (meta.labels or {})[REVISION]
-            or not current.spec.template.spec
-            or not desired.spec.template.spec
-            or current.spec.template.spec.containers[0].image
-            != desired.spec.template.spec.containers[0].image
-        ):
-            raise Blocked(f"Refusing to replace Worker revision in place: {meta.name}")
+        if REVISION in (meta.labels or {}):
+            live = Revision.read(current)
+            if (
+                str(live.number) != (meta.labels or {})[REVISION]
+                or live.spec_hash != (meta.annotations or {}).get(SPEC_HASH)
+                or not desired.spec.template.spec
+                or live.image != desired.spec.template.spec.containers[0].image
+                or not any(
+                    volume.name == "config"
+                    and volume.configMap
+                    and volume.configMap.name == live.config_map
+                    for volume in desired.spec.template.spec.volumes or []
+                )
+            ):
+                raise Blocked(f"Refusing to replace Worker revision in place: {meta.name}")
+            # An existing revision is immutable. Scale only, never rewrite its Pod template.
+            if live.replicas == desired.spec.replicas:
+                return current
+            return await client.patch(
+                StatefulSet,
+                meta.name,
+                {
+                    "metadata": {"resourceVersion": current.metadata.resourceVersion},
+                    "spec": {"replicas": desired.spec.replicas},
+                },
+                namespace=owner.namespace,
+                patch_type=PatchType.MERGE,
+            )
     # Claim only our declared fields, on the exact version we checked above.
     meta.resourceVersion = current.metadata.resourceVersion
     return await client.apply(desired, force=True)
@@ -184,6 +228,7 @@ class Observation:
     ready_coordinators: int = 0
     desired_workers: int | None = None
     upgrade: Progress | None = None
+    worker: WorkerVersions | None = None
 
 
 def status_for(
@@ -232,6 +277,10 @@ def status_for(
             }
         ],
     }
+    if result.worker:
+        status["worker"] = result.worker
+    elif previous and previous.get("worker"):
+        status["worker"] = previous["worker"]
     if result.upgrade:
         status["upgrade"] = result.upgrade.model_dump(by_alias=True)
     elif result.reason == "Blocked" and previous and previous.get("upgrade"):
@@ -263,12 +312,81 @@ async def retire(
     )
 
 
+async def worker_revisions(
+    client: AsyncClient, meta: ClusterMetadata
+) -> tuple[list[Revision], str | None]:
+    """Pin old image-only StatefulSets to their actual config before any desired writes."""
+    sets = []
+    shared = None
+    async for obj in client.list(
+        StatefulSet, namespace=meta.namespace, labels={**labels(meta.name, "worker")}
+    ):
+        if not owned_by(obj, meta.uid) or not obj.metadata:
+            raise Blocked("Worker StatefulSet belongs to another owner")
+        rev = Revision.read(obj)
+        if rev.config_map == f"{meta.name}-config":
+            cm = await get_or_none(client, ConfigMap, rev.config_map, meta.namespace)
+            if (
+                not cm
+                or not owned_by(cm, meta.uid)
+                or not cm.data
+                or not cm.data.get("worker.toml")
+            ):
+                raise Blocked("Missing or foreign legacy Worker configuration")
+            shared = cm.data["worker.toml"]
+            digest = worker_hash(obj.spec.template, shared)
+            if rev.spec_hash and rev.spec_hash != digest:
+                raise Blocked("Legacy Worker configuration changed in place")
+            if not rev.spec_hash:
+                obj = await client.patch(
+                    StatefulSet,
+                    rev.name,
+                    {
+                        "metadata": {
+                            "resourceVersion": obj.metadata.resourceVersion,
+                            "annotations": {SPEC_HASH: digest},
+                        }
+                    },
+                    namespace=meta.namespace,
+                    patch_type=PatchType.MERGE,
+                )
+                rev = Revision.read(obj)
+        elif not rev.spec_hash or rev.config_map != f"{meta.name}-worker-config-r{rev.number}":
+            raise Blocked(f"Unrecognized Worker configuration for {rev.name}")
+        sets.append(rev)
+    return sets, shared
+
+
+async def prune_history(
+    client: AsyncClient, meta: ClusterMetadata, target: Revision, history: list[int], limit: int
+) -> None:
+    # Called with a single live revision. Never retire its ConfigMap, even after rollback.
+    async for cm in client.list(
+        ConfigMap, namespace=meta.namespace, labels={**labels(meta.name, "worker-config")}
+    ):
+        if not cm.metadata or not owned_by(cm, meta.uid) or cm.metadata.deletionTimestamp:
+            continue
+        number = (cm.metadata.labels or {}).get(REVISION)
+        if (
+            number
+            and cm.metadata.name == f"{meta.name}-worker-config-r{number}"
+            and cm.metadata.name != target.config_map
+            and cm.immutable
+        ):
+            await client.delete(ConfigMap, cm.metadata.name, namespace=meta.namespace)
+    for number in sorted((n for n in history if n != target.number), reverse=True)[limit - 1 :]:
+        await client.delete(
+            ControllerRevision, f"{meta.name}-worker-r{number}", namespace=meta.namespace
+        )
+
+
 async def sync_cluster(
     client: AsyncClient,
     meta: ClusterMetadata,
     spec: ClusterSpec,
     previous: Progress | None = None,
     activated: Fleet | None = None,
+    versions: WorkerVersions | None = None,
 ) -> Observation:
     name, namespace = meta.name, meta.namespace
     desired = spec.worker.replicas
@@ -283,16 +401,39 @@ async def sync_cluster(
         raise Blocked("Legacy coordinator Deployment detected. Migrate to a new RiffleCluster.")
 
     endpoints = coordinator_endpoints(meta, spec.coordinator.replicas)
-    sets = []
-    async for obj in client.list(
-        StatefulSet, namespace=namespace, labels={**labels(name, "worker")}
-    ):
-        if not owned_by(obj, meta.uid):
-            raise Blocked("Worker StatefulSet belongs to another owner")
-        sets.append(Revision.read(obj))
-    revision, source = select_revision(sets, spec.worker)
+    sets, shared = await worker_revisions(client, meta)
+    digest = worker_hash(pod_template(name, spec, "worker"), worker_config(meta, spec))
+    history = {
+        obj.revision: (obj.metadata.annotations or {}).get(SPEC_HASH)
+        async for obj in client.list(
+            ControllerRevision, namespace=namespace, labels={**labels(name, "worker-history")}
+        )
+        if obj.metadata
+        and owned_by(obj, meta.uid)
+        and obj.revision
+        and obj.metadata.name == f"{name}-worker-r{obj.revision}"
+        and not obj.metadata.deletionTimestamp
+    }
+    plan = plan_revision(sets, spec.worker, digest, history, versions, previous)
+    revision, source = plan.number, plan.source
+    if plan.reservation:
+        # Commit before creating children. A retry reuses the same number.
+        return Observation(
+            "Upgrading",
+            "Reserved a new Worker revision",
+            worker=plan.versions,
+            endpoints=endpoints,
+            desired_workers=desired,
+            upgrade=plan.reservation,
+        )
     target = None
-    for manifest in resources(meta, spec, revision):
+    for manifest in resources(
+        meta,
+        spec,
+        revision,
+        shared_config=shared,
+        legacy_target=bool(plan.existing and plan.existing.config_map == f"{name}-config"),
+    ):
         obj = await ensure(client, meta, manifest)
         if not isinstance(obj, StatefulSet) or not obj.metadata:
             continue
@@ -324,12 +465,18 @@ async def sync_cluster(
                 )
     if not target:
         raise Blocked("Worker StatefulSet missing UID")
+    if target.spec_hash != digest or (plan.existing and target.uid != plan.existing.uid):
+        raise Blocked("Worker target changed while reconciling")
+    if not source:
+        await prune_history(client, meta, target, list(history), spec.worker.revision_history_limit)
 
     pods = [
         pod
         async for pod in client.list(Pod, namespace=namespace, labels={**labels(name, "worker")})
     ]
-    observed = await observe_workers(pods, target.uid, desired, endpoints)
+    observed = replace(
+        await observe_workers(pods, target.uid, desired, endpoints), worker=plan.versions
+    )
     new = ready_fleet([p for p in pods if owned_by(p, target.uid)])
     progress = Progress.resume(source, target, previous) if source else None
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
@@ -353,7 +500,21 @@ async def sync_cluster(
                 progress.phase = "Cleaning"
                 message = "Waiting for the old Worker StatefulSet to disappear"
             else:
-                old = ready_fleet([p for p in pods if owned_by(p, source.uid)])
+                source_pods = [p for p in pods if owned_by(p, source.uid)]
+                old = ready_fleet(source_pods)
+                # The two fleets can have different heartbeat intervals.
+                cm = await get_or_none(client, ConfigMap, source.config_map, namespace)
+                if (
+                    not cm
+                    or not owned_by(cm, meta.uid)
+                    or not cm.data
+                    or not cm.data.get("worker.toml")
+                ):
+                    raise Blocked("Cannot verify source Worker configuration")
+                interval = tomllib.loads(cm.data["worker.toml"]).get("heartbeat_interval_seconds")
+                peers.source_limits = dict.fromkeys(
+                    map(worker_id, old), peers.heartbeat_limit(interval)
+                )
                 hosts = coordinator_pod_hosts(name, len(endpoints))
                 cleaning = progress.phase == "Cleaning"
                 message = await advance(
@@ -366,6 +527,7 @@ async def sync_cluster(
                     progress,
                     datetime.now(UTC),
                     quorum_ready=observed.reason == "WorkersRegistered",
+                    pending_uids=never_started(source_pods),
                 )
                 # Persist cleanup intent before deleting. Check readiness, safety and
                 # traffic again on the following reconciliation.
@@ -463,8 +625,15 @@ async def reconcile_spec(
     try:
         last = previous.get("upgrade") if previous else None
         return await sync_cluster(
-            client, meta, spec, Progress.model_validate(last) if last else None, activated
+            client,
+            meta,
+            spec,
+            Progress.model_validate(last) if last else None,
+            activated,
+            previous.get("worker") if previous else None,
         )
+    except tomllib.TOMLDecodeError as exc:
+        return Observation("Blocked", f"Invalid Worker TOML: {exc}")
     except Blocked as exc:
         return Observation("Blocked", str(exc))
     except ApiError as exc:
@@ -483,7 +652,6 @@ async def reconcile(
     namespace: str | None,
     uid: str,
     memo: kopf.Memo,
-    patch: kopf.Patch,
     logger: kopf.Logger,
     **_: object,
 ) -> None:
@@ -508,6 +676,24 @@ async def reconcile(
         )
         status = status_for(meta, result, previous)
         if status != previous:
-            patch.status.update(status)
-            if previous and previous.get("upgrade") and "upgrade" not in status:
-                patch.status["upgrade"] = None
+            # Commit before releasing the lock. Never overwrite a concurrent spec or
+            # status update, or let an old timer restore a completed operation.
+            try:
+                await client.patch(
+                    Cluster.Status,
+                    name,
+                    [
+                        {
+                            "op": "test",
+                            "path": "/metadata/resourceVersion",
+                            "value": cluster["metadata"]["resourceVersion"],
+                        },
+                        {"op": "add", "path": "/status", "value": status},
+                    ],
+                    namespace=namespace,
+                    patch_type=PatchType.JSON,
+                )
+            except ApiError as exc:
+                if exc.status.code not in (409, 422):
+                    raise
+                raise kopf.TemporaryError(str(exc), delay=2) from exc

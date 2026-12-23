@@ -1,5 +1,8 @@
 """Render the resources for one namespaced RiffleCluster."""
 
+import hashlib
+import json
+import tomllib
 from collections.abc import Iterator
 from textwrap import dedent
 from typing import Literal
@@ -8,7 +11,7 @@ import tomli_w
 from lightkube.models import apps_v1 as apps
 from lightkube.models import core_v1 as core
 from lightkube.models.meta_v1 import LabelSelector, ObjectMeta
-from lightkube.resources.apps_v1 import StatefulSet
+from lightkube.resources.apps_v1 import ControllerRevision, StatefulSet
 from lightkube.resources.core_v1 import ConfigMap, Service
 
 from models import (
@@ -18,9 +21,10 @@ from models import (
     EphemeralDisk,
     NativeConfig,
     WorkerSpec,
+    quantity_value,
 )
 
-type ManagedResource = ConfigMap | Service | StatefulSet
+type ManagedResource = ConfigMap | Service | StatefulSet | ControllerRevision
 type Component = Literal["worker", "coordinator"]
 
 COORDINATOR_PORT = 21000
@@ -29,6 +33,7 @@ WORKER_PORT = 21100
 HTTP_PORT = 19998
 URPC_PORT = 22200
 REVISION = "riffle.io/revision"
+SPEC_HASH = "riffle.io/spec-hash"
 
 
 def coordinator_hosts(name: str, replicas: int) -> list[str]:
@@ -105,6 +110,43 @@ def worker_config(meta: ClusterMetadata, spec: ClusterSpec) -> str:
             "direct_io_append_enable": False,
         }
     return render_config(config, worker.config)
+
+
+def worker_hash(template: core.PodTemplateSpec, config: str) -> str:
+    """Compare effective settings, including pre-upgrade StatefulSets with API defaults."""
+    pod = template.spec
+    assert pod is not None
+    container = pod.containers[0]
+    compute = container.resources
+    disks = []
+    for volume in pod.volumes or []:
+        if volume.hostPath:
+            disks.append({"path": volume.hostPath.path})
+        elif volume.ephemeral and volume.ephemeral.volumeClaimTemplate:
+            claim = volume.ephemeral.volumeClaimTemplate.spec
+            assert claim.resources and claim.resources.requests
+            disks.append(
+                {
+                    "class": claim.storageClassName,
+                    "bytes": str(quantity_value(claim.resources.requests["storage"]).normalize()),
+                }
+            )
+    # Kubernetes normalizes e.g. 1000m to 1. Compare quantities by value.
+    runtime = {
+        "image": container.image,
+        "config": tomllib.loads(config),
+        "disks": disks,
+        "resources": {
+            section: {k: str(quantity_value(v).normalize()) for k, v in amounts.items()}
+            for section, amounts in (compute.to_dict() if compute else {}).items()
+            if amounts and section in ("limits", "requests")
+        },
+        "nodeSelector": pod.nodeSelector,
+        "tolerations": [t.to_dict() for t in pod.tolerations or []],
+        "affinity": pod.affinity.to_dict() if pod.affinity else None,
+        "spread": [s.to_dict() for s in pod.topologySpreadConstraints or []],
+    }
+    return hashlib.sha256(json.dumps(runtime, sort_keys=True).encode()).hexdigest()
 
 
 def labels(name: str, component: str) -> dict[str, str]:
@@ -304,7 +346,12 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
 
 
 def resources(
-    meta: ClusterMetadata, spec: ClusterSpec, revision: int = 1
+    meta: ClusterMetadata,
+    spec: ClusterSpec,
+    revision: int = 1,
+    *,
+    shared_config: str | None = None,
+    legacy_target: bool = False,
 ) -> Iterator[ManagedResource]:
     """Render in dependency order. The controller waits for the coordinator before workers."""
     name = meta.name
@@ -314,16 +361,42 @@ def resources(
             name=f"{name}-{component}", namespace=meta.namespace, labels=labels(name, component)
         )
 
-    yield ConfigMap(
-        metadata=metadata("config"),
+    template = pod_template(name, spec, "worker")
+    config = worker_config(meta, spec)
+    digest = worker_hash(template, config)
+    yield ControllerRevision(
+        metadata=ObjectMeta(
+            name=f"{name}-worker-r{revision}",
+            namespace=meta.namespace,
+            labels=labels(name, "worker-history"),
+            annotations={SPEC_HASH: digest},
+        ),
+        revision=revision,
         data={
-            "coordinator.toml": render_config(
-                {"grpc_port": COORDINATOR_PORT, "http_port": COORDINATOR_HTTP_PORT},
-                spec.coordinator.config,
-            ),
-            "worker.toml": worker_config(meta, spec),
+            "worker": spec.worker.model_dump(
+                by_alias=True,
+                exclude_none=True,
+                exclude_unset=True,
+                exclude={"replicas", "upgrade", "revision_history_limit"},
+            )
         },
     )
+    if not legacy_target:
+        config_meta = metadata("worker-config")
+        config_meta.name = f"{name}-worker-config-r{revision}"
+        config_meta.annotations = {SPEC_HASH: digest}
+        config_meta.labels = {**labels(name, "worker-config"), REVISION: str(revision)}
+        yield ConfigMap(metadata=config_meta, data={"worker.toml": config}, immutable=True)
+        assert template.spec and template.spec.volumes and template.spec.volumes[0].configMap
+        template.spec.volumes[0].configMap.name = config_meta.name
+
+    coordinator = render_config(
+        {"grpc_port": COORDINATOR_PORT, "http_port": COORDINATOR_HTTP_PORT}, spec.coordinator.config
+    )
+    data = {"coordinator.toml": coordinator}
+    if shared_config is not None:
+        data["worker.toml"] = shared_config
+    yield ConfigMap(metadata=metadata("config"), data=data)
     for component, port in (("coordinator", COORDINATOR_PORT), ("worker", WORKER_PORT)):
         yield Service(
             metadata=metadata(component),
@@ -360,7 +433,7 @@ def resources(
         worker_meta.name = f"{name}-worker-r{revision}"
     selector = {**labels(name, "worker"), REVISION: str(revision)}
     worker_meta.labels = selector
-    template = pod_template(name, spec, "worker")
+    worker_meta.annotations = {SPEC_HASH: digest}
     template.metadata = ObjectMeta(labels=selector)
     yield StatefulSet(
         metadata=worker_meta,

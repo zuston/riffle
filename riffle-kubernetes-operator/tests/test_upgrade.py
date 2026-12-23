@@ -2,17 +2,19 @@
 
 import tomllib
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from lightkube.models.meta_v1 import OwnerReference
 from lightkube.resources.apps_v1 import StatefulSet
+from lightkube.resources.core_v1 import ConfigMap, Pod
 from lightkube.types import CascadeType
 from pydantic import ValidationError
 
 from controller import retire
 from models import ClusterMetadata, ClusterSpec, UpgradeSettings, WorkerSpec
-from resources import REVISION, resources, worker_config
+from resources import REVISION, SPEC_HASH, resources, worker_config
 from upgrade import (
     Blocked,
     Peers,
@@ -21,13 +23,15 @@ from upgrade import (
     Revision,
     WorkerStatus,
     advance,
+    never_started,
+    plan_revision,
     seconds,
     select_revision,
     worker_id,
 )
 
-OLD = Revision("demo-worker", "old", 1, "v1", 2, False)
-NEW = Revision("demo-worker-r2", "new", 2, "v2", 2, False)
+OLD = Revision("demo-worker", "old", 1, "v1", 2, False, "hash1", "demo-worker-config-r1")
+NEW = Revision("demo-worker-r2", "new", 2, "v2", 2, False, "hash2", "demo-worker-config-r2")
 
 
 class WorkerSpecTests(unittest.TestCase):
@@ -67,17 +71,145 @@ class WorkerSpecTests(unittest.TestCase):
 
     def test_revision_selection_recovers_and_reverses(self) -> None:
         worker = WorkerSpec(image="v2", replicas=2)
-        self.assertEqual(select_revision([OLD], worker), (2, OLD))
-        self.assertEqual(select_revision([NEW, OLD], worker), (2, OLD))
-        self.assertEqual(select_revision([NEW], worker), (2, None))
+        self.assertEqual(select_revision([OLD], worker, NEW.spec_hash, 2), (2, OLD))
+        self.assertEqual(select_revision([NEW, OLD], worker, NEW.spec_hash, 3), (2, OLD))
+        self.assertEqual(select_revision([NEW], worker, NEW.spec_hash, 3), (2, None))
         worker.image = "v1"
-        self.assertEqual(select_revision([OLD, NEW], worker), (1, NEW))
+        self.assertEqual(select_revision([OLD, NEW], worker, OLD.spec_hash, 3), (1, NEW))
         worker.replicas = 3
         with self.assertRaises(Blocked):
-            select_revision([OLD, NEW], worker)
+            select_revision([OLD, NEW], worker, OLD.spec_hash, 3)
         worker.image = "v3"
         with self.assertRaises(Blocked):
-            select_revision([OLD, NEW], worker)
+            select_revision([OLD, NEW], worker, OLD.spec_hash, 3)
+
+    def test_config_only_change_and_rollback(self) -> None:
+        worker = WorkerSpec(image="v1", replicas=2)
+        changed = replace(NEW, image="v1")
+        self.assertEqual(select_revision([OLD], worker, "hash2", 2), (2, OLD))
+        self.assertEqual(select_revision([OLD, changed], worker, "hash1", 3), (1, changed))
+        self.assertEqual(select_revision([OLD, changed], worker, "hash2", 3), (2, OLD))
+        self.assertEqual(select_revision([OLD], worker, "hash2", 3), (3, OLD))
+        with self.assertRaisesRegex(Blocked, "Finish or revert"):
+            select_revision([OLD, changed], worker, "hash3", 3)
+        with self.assertRaisesRegex(Blocked, "terminating"):
+            select_revision([replace(OLD, terminating=True), changed], worker, "hash1", 3)
+
+    def test_effective_worker_settings_define_revision(self) -> None:
+        meta = ClusterMetadata(name="demo", uid="cluster", namespace="ns", generation=1)
+
+        def digest(**overrides: object) -> str:
+            spec = ClusterSpec.model_validate(
+                {
+                    "worker": {"image": "v1", "replicas": 2, **overrides},
+                    "coordinator": {"image": "c"},
+                }
+            )
+            manifest = list(resources(meta, spec))[-1]
+            assert manifest.metadata and manifest.metadata.annotations
+            return manifest.metadata.annotations[SPEC_HASH]
+
+        base = digest()
+        self.assertEqual(
+            base, digest(replicas=5, revisionHistoryLimit=1, upgrade={"rollbackWindow": "1h"})
+        )
+        self.assertEqual(base, digest(config={"runtime_config": {"read_thread_num": 2}}))
+        self.assertEqual(digest(config={"b": 2, "a": 1}), digest(config={"a": 1, "b": 2}))
+        self.assertEqual(
+            digest(resources={"limits": {"cpu": "1000m"}}), digest(resources={"limits": {"cpu": 1}})
+        )
+        for override in (
+            {"image": "v2"},
+            {"config": {"runtime_config": {"read_thread_num": 4}}},
+            {"resources": {"requests": {"cpu": "500m"}}},
+            {"memoryCapacityRatio": 0.5},
+            {"memoryCapacity": "64M"},
+            {"storage": "MEMORY"},
+            {"disks": [{"type": "hostPath", "path": "/data1"}]},
+            {"disks": [{"type": "ephemeral", "storageClassName": "fast", "size": "1Gi"}]},
+            {"nodeSelector": {"role": "worker"}},
+            {"podAntiAffinity": "required"},
+            {"tolerations": [{"operator": "Exists"}]},
+            {"topologySpreadConstraints": [{"topologyKey": "zone"}]},
+        ):
+            with self.subTest(override=override):
+                self.assertNotEqual(base, digest(**override))
+
+    def test_worker_configs_are_isolated_and_snapshot_omits_scale_and_policy(self) -> None:
+        meta = ClusterMetadata(name="demo", uid="cluster", namespace="ns", generation=1)
+        spec = ClusterSpec.model_validate(
+            {
+                "worker": {"image": "v1", "replicas": 2, "upgrade": {"startupTimeout": "2min"}},
+                "coordinator": {"image": "c"},
+            }
+        )
+        for number in (1, 2):
+            spec.worker.config = {"tags": [f"version-{number}"]}
+            snapshot, cm, coordinator, *_, sts = resources(meta, spec, number)
+            assert isinstance(cm, ConfigMap) and cm.data and cm.metadata
+            assert isinstance(coordinator, ConfigMap) and coordinator.data
+            self.assertEqual(
+                snapshot.to_dict()["data"],
+                {"worker": {"image": "v1", "config": spec.worker.config}},
+            )
+            self.assertTrue(cm.immutable)
+            self.assertEqual(cm.metadata.name, f"demo-worker-config-r{number}")
+            self.assertEqual(
+                tomllib.loads(cm.data["worker.toml"])["tags"], spec.worker.config["tags"]
+            )
+            self.assertNotIn("worker.toml", coordinator.data)
+            volume = sts.to_dict()["spec"]["template"]["spec"]["volumes"][0]
+            self.assertEqual(volume["configMap"]["name"], cm.metadata.name)
+
+    def test_restart_reuses_reservation_but_rollback_consumes_number(self) -> None:
+        worker = WorkerSpec(image="v1", replicas=2)
+        candidate = replace(NEW, image=worker.image)
+        plan = plan_revision([OLD], worker, "hash2", {}, None, None)
+        assert plan.reservation
+        self.assertEqual(plan.number, 2)
+        restored = Progress.model_validate(plan.reservation.model_dump(by_alias=True))
+        retry = plan_revision([OLD], worker, "hash2", {2: "hash2"}, plan.versions, restored)
+        self.assertEqual(retry.number, 2)
+        self.assertIsNone(retry.reservation)
+        progress = Progress.resume(OLD, candidate, restored)
+        self.assertEqual(progress.started_at, restored.started_at)
+        self.assertEqual(progress.to_uid, candidate.uid)
+        with self.assertRaisesRegex(Blocked, "replaced"):
+            plan_revision(
+                [OLD, replace(candidate, uid="other")], worker, "hash1", {}, plan.versions, progress
+            )
+        reverse = plan_revision([OLD, candidate], worker, "hash1", {}, plan.versions, progress)
+        self.assertEqual(reverse.source, candidate)
+        after = plan_revision([OLD], worker, "hash2", {}, reverse.versions, None)
+        self.assertEqual(after.number, 3)
+        self.assertEqual(plan_revision([], worker, "hash1", {1: "hash1"}, None, None).number, 1)
+
+    def test_only_pending_workers_without_container_history_are_skippable(self) -> None:
+        waiting = {
+            "name": "worker",
+            "ready": False,
+            "restartCount": 0,
+            "image": "test",
+            "imageID": "",
+            "state": {"waiting": {"reason": "ImagePullBackOff"}},
+        }
+
+        def pending(uid: str, **status: object) -> Pod:
+            return Pod.from_dict(
+                {
+                    "metadata": {"uid": uid},
+                    "status": {"phase": "Pending", **status},
+                }
+            )
+
+        pods = [
+            pending("unscheduled"),
+            pending("pulling", podIP="a", containerStatuses=[waiting]),
+            pending("unknown", podIP="b"),
+            pending("restarting", podIP="c", containerStatuses=[{**waiting, "restartCount": 1}]),
+            pending("running", phase="Running"),
+        ]
+        self.assertEqual(never_started(pods), ["pulling", "unscheduled"])
 
 
 class BlueGreenTests(unittest.IsolatedAsyncioTestCase):
@@ -139,6 +271,9 @@ class BlueGreenTests(unittest.IsolatedAsyncioTestCase):
         await self.step()
         self.peers.activate.assert_not_awaited()
         self.report("d", "UNHEALTHY")
+        await self.step()
+        self.assertTrue(self.progress.activation_started)
+        self.peers.activate.assert_not_awaited()
         await self.step()
         self.peers.activate.assert_any_await("d", revert=False)
         self.peers.exclude.assert_not_awaited()
@@ -214,6 +349,76 @@ class BlueGreenTests(unittest.IsolatedAsyncioTestCase):
         self.peers.activate.assert_any_await("d", revert=True)
         self.peers.exclude.assert_not_awaited()
 
+    async def test_same_image_reversal_drains_new_apps_and_resets_old_window(self) -> None:
+        candidate = replace(NEW, image=OLD.image)
+        forward = Progress.resume(OLD, candidate, None)
+        forward.activation_started = True
+        forward.phase = "Decommissioning"
+        forward.decommission_started_at = (self.now - timedelta(days=2)).isoformat()
+        forward.stable_since = forward.decommission_started_at
+        self.progress = Progress.resume(candidate, OLD, forward)
+        self.assertEqual(self.progress.direction, "Rollback")
+        self.assertIsNone(self.progress.stable_since)
+        self.assertIsNone(self.progress.decommission_started_at)
+        # Even if the Coordinator still says ACTIVE, the reactivation RPC must complete.
+        self.peers.activate.return_value = False
+        await self.step()
+        self.peers.activate.assert_any_await("c", revert=True)
+        self.peers.status.assert_not_awaited()
+        self.peers.activate.return_value = True
+        self.statuses["a"].state = "DECOMMISSIONING"
+        self.statuses["a"].active_applications = 1
+        self.report("a", "DECOMMISSIONING")
+        await self.step(1)
+        self.assertEqual(self.progress.remaining_app_registrations, 1)
+        self.progress = Progress.resume(
+            candidate,
+            OLD,
+            Progress.model_validate_json(self.progress.model_dump_json(by_alias=True)),
+        )
+        await self.step(20)
+        self.assertEqual(self.progress.phase, "Decommissioning")
+        self.statuses["a"].state = "DECOMMISSIONED"
+        self.statuses["a"].active_applications = 0
+        self.report("a", "DECOMMISSIONED")
+        await self.step(21)
+        await self.step(31)
+        self.assertEqual(self.progress.phase, "Cleaning")
+
+    async def test_pending_workers_never_skip_drain_after_activation(self) -> None:
+        forward = Progress.resume(OLD, NEW, None)
+        for activated in (False, True):
+            forward.activation_started = activated
+            rollback = Progress.resume(NEW, OLD, forward)
+            self.peers.activate.return_value = True
+            for offset in (0, 15):
+                await advance(
+                    self.peers,
+                    self.hosts,
+                    {},
+                    self.new,
+                    2,
+                    self.settings,
+                    rollback,
+                    self.now + timedelta(seconds=offset),
+                    quorum_ready=True,
+                    pending_uids=["pod1", "pod2"],
+                )
+            self.assertEqual(rollback.phase == "Cleaning", not activated)
+
+    async def test_restart_requires_fresh_quiet_time_before_rollback_window(self) -> None:
+        self.settings.rollback_window = "20s"
+        await self.step()
+        with patch("upgrade.OBSERVER", "another-process"):
+            await self.step(10)
+            self.assertEqual(self.progress.phase, "Decommissioning")
+            await self.step(20)
+            self.assertEqual(self.progress.phase, "Retaining")
+            await self.step(39)
+            self.assertEqual(self.progress.phase, "Retaining")
+            await self.step(40)
+            self.assertEqual(self.progress.phase, "Cleaning")
+
     async def test_retire_checks_latest_parent_and_both_owners(self) -> None:
         client = AsyncMock()
         meta = ClusterMetadata(name="demo", uid="cluster", namespace="ns", generation=2)
@@ -235,6 +440,7 @@ class BlueGreenTests(unittest.IsolatedAsyncioTestCase):
                     controller=True,
                 )
             ]
+            manifest.metadata.annotations = {"riffle.io/spec-hash": rev.spec_hash}
             objects.append(manifest)
         parent = {
             "metadata": meta.model_dump(),
