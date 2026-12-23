@@ -235,16 +235,14 @@ def main() -> None:
         namespace, pod = args.prometheus_pod.split("/")
         proxy = f"/api/v1/namespaces/{namespace}/pods/{pod}:9090/proxy/api/v1/query"
         query = (
-            '{__name__=~"up|total_received_data|total_read_data|riffle_coordinator_.*_workers",'
+            '{__name__=~"up|total_received_data|total_read_data",'
             f'namespace="{args.namespace}",riffle_cluster="{name}",managed_by="riffle-operator"}}'
         )
         workers = {
             f"{old}{f'-r{r}' if r > 1 else ''}-{i}": str(r) for r in revisions for i in range(2)
         }
-        coordinators = {f"{name}-coordinator-{i}" for i in range(2)}
-        targets = {(p, "worker", r) for p, r in workers.items()} | {
-            (p, "coordinator", None) for p in coordinators
-        }
+        # Query all roles so an unexpected Coordinator target also fails this check.
+        targets = {(p, "worker", r): 1 for p, r in workers.items()}
         # Both apps append and read data on their original Pods, even during rollback.
         written = {
             f"{p}-0": sum(map(len, a.blocks)) for p, a in zip((old, new), apps, strict=False)
@@ -267,18 +265,10 @@ def main() -> None:
                 if metric == "up":
                     up[target, labels["riffle_role"], labels.get("revision")] = value
                 samples.setdefault(target, {})[metric] = value
-            return (
-                up == dict.fromkeys(targets, 1)
-                and all(
-                    samples[p].get(metric, -1) >= written.get(p, 0)
-                    for p in workers
-                    for metric in ("total_received_data", "total_read_data")
-                )
-                and all(
-                    samples[p].get("riffle_coordinator_available_workers") == 2
-                    and samples[p].get("riffle_coordinator_registered_workers") == len(workers)
-                    for p in coordinators
-                )
+            return up == targets and all(
+                samples[p].get(metric, -1) >= written.get(p, 0)
+                for p in workers
+                for metric in ("total_received_data", "total_read_data")
             )
 
         try:

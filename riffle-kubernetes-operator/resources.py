@@ -185,16 +185,7 @@ def pod_monitor(meta: ClusterMetadata, settings: PodMonitorSpec) -> GenericNames
             name=f"{meta.name}-monitor", namespace=meta.namespace, labels=settings.labels
         ),
         spec={
-            "selector": {
-                "matchLabels": {"app.kubernetes.io/instance": meta.name},
-                "matchExpressions": [
-                    {
-                        "key": "app.kubernetes.io/component",
-                        "operator": "In",
-                        "values": ["worker", "coordinator"],
-                    }
-                ],
-            },
+            "selector": {"matchLabels": labels(meta.name, "worker")},
             "podMetricsEndpoints": [
                 {
                     "port": "http",
