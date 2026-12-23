@@ -158,6 +158,12 @@ same Riffle image containing both executables.
 Both components run as UID/GID `65532`. The Worker's init containers use
 the Worker image. Pin compatible versions for the two components.
 
+The operator reads the plain-text state from `GET /admin?get_state` when
+activating a Worker. During upgrades it requests `GET /admin?get_state=detail`
+from each old Worker for the state, application and in-flight request counts,
+read and write byte counters, and `safe_to_delete` flag. A plain-text response
+to the detailed query blocks cleanup.
+
 ### Start the demo
 
 [deploy/example.yaml](deploy/example.yaml) runs two Coordinators and two
@@ -537,7 +543,10 @@ riffle_kubectl get rifflecluster "$CLUSTER" -o json | jq '.status | {upgrade, co
    propagation both groups can briefly receive work. Once every Coordinator
    confirms exclusion, the operator calls the Worker decommission RPC.
 3. **Decommissioning** keeps old shuffle blocks accessible to existing Spark
-   jobs. `remainingAppRegistrations` sums registrations across old Workers,
+   jobs. Workers still accept delayed shuffle registrations, even after they
+   report `DECOMMISSIONED`. A new registration makes `safe_to_delete` false
+   until the Worker is idle again.
+   `remainingAppRegistrations` sums registrations across old Workers,
    so a single job may account for multiple registrations. The operator relies
    on Riffle application heartbeats and unregister events. A lost heartbeat
    can expire an application according to the Server configuration.
