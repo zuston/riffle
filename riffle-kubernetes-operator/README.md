@@ -13,14 +13,14 @@ flowchart LR
     CR["RiffleCluster spec"] --> OP["Kopf operator"]
     OP -->|creates| CFG["ConfigMap with two TOML files"]
     OP -->|manages| C["Coordinator StatefulSet"]
-    OP -->|manages| W["Worker StatefulSet"]
+    OP -->|manages| W["Worker StatefulSets by revision"]
     W -->|heartbeats to each peer| C
     D["Spark driver"] -->|requests assignments| C
     E["Spark executors"] <-->|shuffle blocks| W
 ```
 
 The [controller](controller.py) watches `riffle.io/v1alpha1` resources in its
-own namespace. On creation, resume, spec changes and every 10 seconds it
+own namespace. On creation, resume, spec changes and every 5 seconds it
 validates the [spec](models.py), reconciles the [child resources](resources.py)
 and reports health in `status`. Spark sends no shuffle data through the operator.
 
@@ -35,7 +35,10 @@ For a cluster named `demo`, startup works as follows.
    `demo-worker` StatefulSet. Each new Worker also checks both addresses in
    its init container. Workers register with both peers through per-Pod DNS
    on the headless Service, such as `demo-coordinator-0.demo-coordinator:21000`.
-4. Spark requests assignments through the dedicated Coordinator Services.
+4. Workers start in `UNHEALTHY` to prevent early assignments. The operator
+   activates ready Workers. During an upgrade it waits for the whole new
+   group to register with every Coordinator before activating the group.
+5. Spark requests assignments through the dedicated Coordinator Services.
    Assignments contain **Worker Pod IPs**. Executors read and write directly
    to those IPs. The headless `demo-worker` Service supplies Pod identities.
 
@@ -115,6 +118,10 @@ and Deployment](deploy/operator.yaml) once per Riffle namespace. Review
 `RIFFLE_HOST_PATHS` first. Set it to an empty string in the manifest to
 disable host directories. Restrict write access to `RiffleCluster` objects
 to trusted users because they can select the runtime image and allowed mounts.
+The Role grants the operator permission to list and delete StatefulSets in
+this namespace. Use a dedicated namespace. Allow the operator to connect to
+Coordinator Pods on TCP `21000` and `20020` and Worker Pods on TCP `21100`
+and `19998`. Restrict the HTTP admin ports to trusted clients.
 
 ```sh
 sed "s|riffle-operator:local|$OPERATOR_IMAGE|" deploy/operator.yaml | \
@@ -135,16 +142,17 @@ riffle_kubectl get deployment riffle-operator
 ## Deploy a RiffleCluster
 
 Choose the demo or customize a manifest **before** creating the cluster.
-The operator supports increasing the Worker count. Component images, Coordinator
-count, placement, resources, storage and native configuration are fixed at creation.
+The operator supports increasing the Worker count and [changing the Worker
+image](#upgrade-workers). The Coordinator image and count, placement,
+resources, storage and native configuration are fixed at creation.
 
 Both image fields are required. They can point to different builds or to the
 same Riffle image containing both executables.
 
 | Field | What the image must provide |
 | --- | --- |
-| `spec.coordinator.image` | `riffle-coordinator` on the executable search path. |
-| `spec.worker.image` | `riffle-server` plus Bash, `timeout` and `sleep` for startup. With host paths the disk setup also needs `mkdir`. |
+| `spec.coordinator.image` | `riffle-coordinator` with HTTP `GET /workers`. |
+| `spec.worker.image` | `riffle-server` with managed decommission and HTTP `GET /decommission`, plus Bash, `timeout` and `sleep` for startup. With host paths the disk setup also needs `mkdir`. |
 
 Both components run as UID/GID `65532`. The Worker's init containers use
 the Worker image. Pin compatible versions for the two components.
@@ -218,7 +226,8 @@ The [CRD](deploy/crd.yaml) and [models](models.py) reject overrides of
 `grpc_port` and `http_port` in either component. Worker configuration also
 protects `urpc_port`, `coordinator_quorum`, `store_type`, `memory_store.capacity`,
 `localfile_store.data_paths`, `localfile_store.launch_purge_enable`,
-`fallback_random_ports_enable`, `conf_reload_enable` and `config_path`.
+`fallback_random_ports_enable`, `conf_reload_enable`, `config_path`,
+`initial_unhealthy_status_enable` and `decommission_auto_shutdown_enable`.
 
 ### Choose Worker storage
 
@@ -378,8 +387,8 @@ remote Workers. Expect buckets 0 through 3 with 2,500 rows each.
 desired counts. During scale-out you might see
 
 ```text
-NAME   PHASE     COORDINATORS   WORKERS   REGISTERED   AGE
-demo   Pending   2/2            7/10      5/10         30m
+NAME   PHASE     COORDINATORS   WORKERS   REGISTERED   UPGRADE   DECOMMISSIONED   AGE
+demo   Pending   2/2            7/10      5/10                                    30m
 ```
 
 `COORDINATORS` counts ready listeners. `WORKERS` counts ready Worker Pods.
@@ -392,6 +401,7 @@ connected Coordinator knows about five of the ten requested Workers.
 | Ready | All Workers are ready. Every Coordinator is serving and has all desired Workers registered. |
 | Degraded | All Workers are ready and at least one Coordinator can serve the full fleet. The Ready condition stays true. |
 | Pending | Startup is in progress, Workers are missing or no Coordinator can serve the full fleet. |
+| Upgrading | Worker counts refer to the requested image. The UPGRADE column shows the current step. DECOMMISSIONED counts old Workers safe to remove. |
 | Blocked | Check the condition message for a configuration, ownership or migration issue. |
 
 For automation, compare `status.observedGeneration` with `metadata.generation`.
@@ -409,9 +419,12 @@ riffle_kubectl describe rifflecluster "$CLUSTER"
 riffle_kubectl get events --sort-by=.metadata.creationTimestamp
 riffle_kubectl logs deployment/riffle-operator --tail=100
 riffle_kubectl logs "$CLUSTER-coordinator-0" -c coordinator --tail=100
-riffle_kubectl logs "$CLUSTER-worker-0" -c worker --tail=100
-riffle_kubectl exec "$CLUSTER-worker-0" -c worker -- cat /etc/riffle/worker.toml
-riffle_kubectl exec -it "$CLUSTER-worker-0" -c worker -- bash
+SELECTOR="app.kubernetes.io/instance=$CLUSTER,app.kubernetes.io/component=worker"
+riffle_kubectl get pods -l "$SELECTOR" -L riffle.io/revision
+WORKER=$(riffle_kubectl get pods -l "$SELECTOR" -o jsonpath='{.items[0].metadata.name}')
+riffle_kubectl logs "$WORKER" -c worker --tail=100
+riffle_kubectl exec "$WORKER" -c worker -- cat /etc/riffle/worker.toml
+riffle_kubectl exec -it "$WORKER" -c worker -- bash
 ```
 
 If a Pod is Pending, inspect `riffle_kubectl describe pod "$CLUSTER-coordinator-1"`
@@ -419,7 +432,7 @@ for placement failures or `riffle_kubectl get pvc` for unbound disks.
 For shell access to the **Minikube node** hosting a Worker, use
 
 ```sh
-NODE=$(riffle_kubectl get pod "$CLUSTER-worker-0" -o jsonpath='{.spec.nodeName}')
+NODE=$(riffle_kubectl get pod "$WORKER" -o jsonpath='{.spec.nodeName}')
 minikube -p "$PROFILE" ssh --node="$NODE"
 ```
 
@@ -437,12 +450,67 @@ riffle_kubectl get rifflecluster "$CLUSTER" --watch
 Wait for `Ready` with `WORKERS` and `REGISTERED` both at `3/3`. Press Ctrl-C
 to stop watching.
 
+### Upgrade Workers
+
+Start with a Ready cluster created by this operator version. Reserve capacity
+for **two full groups of Workers** including memory, disks, PVC quotas and
+placement constraints. For example, two Workers with required host separation
+need four eligible hosts during the upgrade. Keep the replica count fixed.
+Change only the Worker image reference to a unique tag or digest in your
+saved manifest and reapply it. These optional settings show the defaults.
+
+```yaml
+spec:
+  worker:
+    image: registry.example.com/riffle-server:v3
+    upgrade:
+      strategy: BlueGreen
+      startupTimeout: 30min
+      decommissionTimeout: 1d
+      decommissionStablePeriod: 1min
+```
+
+Durations accept a positive integer and one unit (`ms`, `s`, `min`, `h`, `d`).
+Checks run about every 5 seconds. To patch an existing cluster directly,
+set the new image, then watch the transition and inspect its status.
+
+```sh
+IMAGE=registry.example.com/riffle-server:v3
+riffle_kubectl patch rifflecluster "$CLUSTER" --type merge \
+  -p "$(jq -nc --arg image "$IMAGE" '{spec:{worker:{image:$image}}}')"
+riffle_kubectl get rifflecluster "$CLUSTER" --watch
+# In a second shell with the same context and namespace
+riffle_kubectl get rifflecluster "$CLUSTER" -o json | jq '.status | {upgrade, conditions}'
+```
+
+1. **Provisioning** creates a second StatefulSet such as `demo-worker-r2`.
+   The original Pods keep their IPs and shuffle blocks. The operator checks
+   that every Coordinator can assign every replacement Worker.
+2. **Switching** excludes old Workers from new assignments. During heartbeat
+   propagation both groups can briefly receive work. Once every Coordinator
+   confirms exclusion, the operator calls the Worker decommission RPC.
+3. **Decommissioning** keeps old shuffle blocks accessible to existing Spark
+   jobs. `remainingAppRegistrations` sums registrations across old Workers,
+   so a single job may account for multiple registrations. The operator relies
+   on Riffle application heartbeats and unregister events. A lost heartbeat
+   can expire an application according to the Server configuration.
+4. **Cleaning** requires every old Worker and all Coordinators to report
+   `DECOMMISSIONED`. Every old Worker must report zero applications, in-flight
+   requests and pending spills. Read and write counters must stay unchanged
+   for the stable period. The operator rechecks before removing the entire
+   old StatefulSet. The Coordinator endpoints stay the same. Wait for
+   `Ready` at the new generation before another change.
+
+**Paused** retains both groups on timeout. Inspect the condition message,
+fix capacity or connectivity, then increase the applicable timeout to cover
+elapsed time. Before Cleaning, setting the image back to `status.upgrade.fromImage`
+reverses the upgrade. Both groups still have to be reachable to complete
+decommission. An unreachable Worker blocks automatic removal. Deleting a
+Pod or the cluster manually can destroy shuffle data.
+
 ### Replace or remove a cluster
 
-Both image references are immutable. The Worker StatefulSet uses `OnDelete`.
-Automatic rolling upgrades and graceful Worker draining are currently unsupported.
-
-For a new image, immutable setting change or migration from a legacy Coordinator
+For a new Coordinator image, immutable setting change or migration from a legacy Coordinator
 Deployment, create a second `RiffleCluster` with a different name. Verify its
 status and point **new jobs** at its quorum. Keep the previous cluster until
 all jobs using it finish. Then delete only the retired resource, for example
