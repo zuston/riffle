@@ -16,6 +16,22 @@ Services are split into the following roles:
 
 All services are connected via the `riffle-network` network, supporting hostname-based communication.
 
+## Run the Spark SQL suite on Kind
+
+With Docker Buildx, Kind 0.33.0, kubectl, jq and shasum installed, run this from the repository root.
+
+```bash
+dev/integration/kubernetes/run.sh
+```
+
+The script builds images from the checkout and creates a temporary Kind cluster with an isolated kubeconfig.
+The Riffle operator starts two coordinators and two workers. A Spark Job runs the same `endpoint.sh run-tests`,
+`spark-defaults.conf`, `basic.scala` and `sql_set/*.sql` as Compose. The script verifies shuffle reads and
+writes and deletes the cluster on exit. Set `RIFFLE_TEST_LOGS` to choose the log directory.
+
+The Spark image copies the distribution and client JARs from the published amd64 integration base selected
+by the hash of `Dockerfile.base`. Set `RIFFLE_INTEGRATION_BASE_IMAGE` to test a custom base image.
+
 ## Build the Integration Base Image
 
 The service image uses a local base image containing the toolchain, Spark, Hadoop, Uniffle, and static JARs. Build it once before starting the services:

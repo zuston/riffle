@@ -1,0 +1,24 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spark-sql
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      containers:
+        - name: spark
+          image: riffle-spark-kind:ci
+          imagePullPolicy: Never
+          env:
+            - name: COORDINATOR_QUORUM
+              valueFrom:
+                configMapKeyRef:
+                  name: spark-client
+                  key: quorum
+          resources:
+            requests: {cpu: "1", memory: 2Gi}
+            limits: {memory: 4Gi}
