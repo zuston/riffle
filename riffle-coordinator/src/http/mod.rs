@@ -31,10 +31,6 @@ use tokio::net::TcpListener;
 fn routes(application_manager: ApplicationManager, cluster_manager: ClusterManagerRef) -> Route {
     let handler = ApplicationHandler::new(application_manager.clone());
     Route::new()
-        .at(
-            "/metrics",
-            get(worker::metrics).data(cluster_manager.clone()),
-        )
         .at("/workers", get(worker::workers).data(cluster_manager))
         .at(handler.get_route_path(), handler.get_route_method())
         .at(
@@ -79,25 +75,6 @@ mod tests {
         response.into_body().into_json().await.unwrap()
     }
 
-    async fn assert_metrics(endpoint: &Route, registered: usize, available: usize) {
-        let response = endpoint
-            .call(Request::builder().uri("/metrics".parse().unwrap()).finish())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), poem::http::StatusCode::OK);
-        assert_eq!(
-            response.content_type(),
-            Some("text/plain; version=0.0.4; charset=utf-8")
-        );
-        let metrics = response.into_body().into_string().await.unwrap();
-        assert!(metrics.contains(&format!(
-            "riffle_coordinator_registered_workers {registered}\n"
-        )));
-        assert!(metrics.contains(&format!(
-            "riffle_coordinator_available_workers {available}\n"
-        )));
-    }
-
     #[tokio::test]
     async fn workers_endpoint_reflects_heartbeat_updates() {
         use riffle_proto::uniffle::{ServerStatus, StorageInfo};
@@ -106,7 +83,6 @@ mod tests {
         let coordinator = DefaultCoordinatorServer::new(&cluster, &apps);
         let endpoint = routes(apps, cluster);
         assert_eq!(get_workers(&endpoint).await, json!([]));
-        assert_metrics(&endpoint, 0, 0).await;
 
         let mut heartbeat = ShuffleServerHeartBeatRequest {
             server_id: Some(ShuffleServerId {
@@ -131,7 +107,6 @@ mod tests {
             .await
             .unwrap();
         let workers = get_workers(&endpoint).await;
-        assert_metrics(&endpoint, 1, 1).await;
         let age = workers[0]["last_heartbeat_age_ms"].as_u64().unwrap();
         assert_eq!(
             workers,
@@ -168,7 +143,6 @@ mod tests {
             .unwrap();
         let workers = get_workers(&endpoint).await;
         assert_eq!(workers.as_array().unwrap().len(), 2);
-        assert_metrics(&endpoint, 2, 0).await;
         assert_eq!(workers[0]["id"], "worker-a");
         assert_eq!(workers[0]["available"], false);
         assert_eq!(workers[0]["storage"][0]["mount_point"], "/data");

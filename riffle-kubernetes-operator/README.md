@@ -425,7 +425,7 @@ Monitoring is opt-in. Install Prometheus Operator and its
 and operator. The Prometheus resource must select the Riffle namespace
 through `podMonitorNamespaceSelector` and the monitor's labels through
 `podMonitorSelector`. Give Prometheus access to discover Pods in that namespace
-and reach their HTTP ports. These ports also serve admin requests.
+and reach the Worker HTTP port, which also serves admin requests.
 
 Merge this example into the RiffleCluster, adjusting `labels` to match your
 Prometheus installation. The default interval is `20s`.
@@ -441,7 +441,7 @@ spec:
 ```
 
 The operator maintains one `<cluster>-monitor` in the cluster's namespace.
-Enabling it covers all Worker revisions and all Coordinators.
+It selects only Worker Pods, including all live revisions during a drain.
 Changing these settings leaves the Worker revision and Coordinator template
 unchanged. Disabling monitoring or deleting the cluster removes the owned
 monitor. A missing CRD or insufficient permissions set `PodMonitorReady=False`
@@ -449,10 +449,8 @@ independently of cluster readiness. The operator retries automatically.
 `PodMonitorReady=True` confirms resource reconciliation. Check `up` in
 Prometheus for actual scrape health.
 
-Both components expose `/metrics` on the named `http` port. Workers use
-`19998` and expose read and write counters without a Pushgateway. Coordinators
-use `20020` and report live and assignable Worker counts per peer. Upgrade
-older Coordinator images that lack `/metrics` before enabling monitoring.
+Workers expose read and write counters at `/metrics` on the named `http`
+port (`19998`) without a Pushgateway.
 Older Workers may require `spec.worker.config.metrics: {}` for traffic counters.
 Adding that native setting starts a Worker upgrade.
 
@@ -464,11 +462,10 @@ or rollback, check each group separately with these PromQL queries.
 up{namespace="riffle-system", riffle_cluster="demo"}
 sum by (revision) (rate(total_received_data{namespace="riffle-system", riffle_cluster="demo", riffle_role="worker"}[2m]))
 sum by (revision) (rate(total_read_data{namespace="riffle-system", riffle_cluster="demo", riffle_role="worker"}[2m]))
-riffle_coordinator_available_workers{namespace="riffle-system", riffle_cluster="demo"}
 ```
 
 During cleanup, a terminating Pod may briefly have `up=0` before discovery
-removes it. Registered Worker counts can lag removal until heartbeats expire.
+removes it.
 
 ## Operate a cluster
 
@@ -686,8 +683,8 @@ on failure. Omit `--restart-operator` to leave the operator running throughout.
 To also verify PodMonitor discovery, add the following arguments to the
 Worker test. Use a Prometheus Pod reachable through the Kubernetes Pod
 proxy on port 9090 and labels selected by that instance. The test uses a
-3-second scrape interval. It checks both revisions' read and write counters,
-both Coordinators' gauges, and target removal after rollback and upgrade.
+3-second scrape interval. It checks the exact Worker targets, both revisions'
+read and write counters, and target removal after rollback and upgrade.
 
 ```sh
 --prometheus-pod monitoring/prometheus-pm-0 --pod-monitor-labels '{"team":"riffle"}'

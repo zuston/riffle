@@ -197,7 +197,7 @@ spec:
                   type: object
                   properties:
                     podMonitor:
-                      description: Manage one namespaced PodMonitor for all live Worker revisions and Coordinators.
+                      description: Manage one namespaced PodMonitor for all live Worker revisions.
                       type: object
                       properties:
                         enabled: {type: boolean, default: false}

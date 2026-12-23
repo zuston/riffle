@@ -636,9 +636,15 @@ class PodMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([obj.to_dict() for obj in resources(meta, spec)], before)
         monitor = pod_monitor(meta, spec.monitoring.pod_monitor).to_dict()
         self.assertEqual(monitor["metadata"]["labels"], {"team": "rss"})
-        selector = monitor["spec"]["selector"]
-        self.assertEqual(selector["matchLabels"], {"app.kubernetes.io/instance": "demo"})
-        self.assertEqual(selector["matchExpressions"][0]["values"], ["worker", "coordinator"])
+        self.assertEqual(
+            monitor["spec"]["selector"],
+            {
+                "matchLabels": {
+                    "app.kubernetes.io/instance": "demo",
+                    "app.kubernetes.io/component": "worker",
+                }
+            },
+        )
         (endpoint,) = monitor["spec"]["podMetricsEndpoints"]
         self.assertEqual(
             (endpoint["port"], endpoint["path"], endpoint["interval"]), ("http", "/metrics", "1m")
@@ -660,10 +666,6 @@ class PodMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(synced["status"], "True")
         created = client.create.await_args.args[0].to_dict()
         self.assertEqual(created["metadata"]["ownerReferences"][0]["uid"], meta.uid)
-        (role_selector,) = created["spec"]["selector"]["matchExpressions"]
-        self.assertEqual(role_selector["key"], "app.kubernetes.io/component")
-        self.assertEqual(role_selector["operator"], "In")
-        self.assertEqual(role_selector["values"], ["worker", "coordinator"])
         created["metadata"]["resourceVersion"] = "7"
         client.get.return_value = PodMonitor.from_dict(created)
         previous = status_for(meta, Observation("WorkersRegistered", "ok", monitor=synced), None)
