@@ -3,7 +3,11 @@ name: Spark SQL on Kubernetes
 on:
   push:
     branches: [master]
+    paths:
+      - "riffle-kubernetes-operator/**"
   pull_request:
+    paths:
+      - "riffle-kubernetes-operator/**"
   workflow_dispatch:
 
 permissions:
