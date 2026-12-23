@@ -16,8 +16,10 @@
 // under the License.
 
 mod application;
+mod worker;
 
 use crate::application::ApplicationManager;
+use crate::cluster::ClusterManagerRef;
 use application::ApplicationHandler;
 use log::info;
 use poem::listener::TcpAcceptor;
@@ -26,9 +28,10 @@ use riffle_server::http::Handler;
 use std::future::Future;
 use tokio::net::TcpListener;
 
-fn routes(application_manager: ApplicationManager) -> Route {
+fn routes(application_manager: ApplicationManager, cluster_manager: ClusterManagerRef) -> Route {
     let handler = ApplicationHandler::new(application_manager.clone());
     Route::new()
+        .at("/workers", get(worker::workers).data(cluster_manager))
         .at(handler.get_route_path(), handler.get_route_method())
         .at(
             "/apps/:app_id",
@@ -38,12 +41,13 @@ fn routes(application_manager: ApplicationManager) -> Route {
 
 pub async fn serve(
     application_manager: ApplicationManager,
+    cluster_manager: ClusterManagerRef,
     listener: TcpListener,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     info!("Starting HTTP server on {}", listener.local_addr()?);
     Server::new_with_acceptor(TcpAcceptor::from_tokio(listener)?)
-        .run_with_graceful_shutdown(routes(application_manager), shutdown, None)
+        .run_with_graceful_shutdown(routes(application_manager, cluster_manager), shutdown, None)
         .await
 }
 
@@ -58,12 +62,101 @@ mod tests {
     use riffle_proto::uniffle::{ApplicationInfo, ShuffleServerHeartBeatRequest, ShuffleServerId};
     use serde_json::json;
 
+    async fn get_workers(endpoint: &Route) -> serde_json::Value {
+        let response = endpoint
+            .call(Request::builder().uri("/workers".parse().unwrap()).finish())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), poem::http::StatusCode::OK);
+        assert_eq!(
+            response.content_type(),
+            Some("application/json; charset=utf-8")
+        );
+        response.into_body().into_json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn workers_endpoint_reflects_heartbeat_updates() {
+        use riffle_proto::uniffle::{ServerStatus, StorageInfo};
+        let apps = ApplicationManager::default();
+        let cluster = ClusterManager::new(&Config::default());
+        let coordinator = DefaultCoordinatorServer::new(&cluster, &apps);
+        let endpoint = routes(apps, cluster);
+        assert_eq!(get_workers(&endpoint).await, json!([]));
+
+        let mut heartbeat = ShuffleServerHeartBeatRequest {
+            server_id: Some(ShuffleServerId {
+                id: "worker-b".into(),
+                ip: "10.0.0.2".into(),
+                port: 21100,
+                netty_port: 22200,
+                jetty_port: 19998,
+            }),
+            tags: vec!["GRPC_NETTY".into()],
+            start_time_ms: Some(1_000),
+            available_memory: 4096,
+            used_memory: 512,
+            pre_allocated_memory: 16,
+            event_num_in_flush: 2,
+            version: Some("0.30.0".into()),
+            git_commit_id: Some("abc".into()),
+            ..Default::default()
+        };
+        coordinator
+            .heartbeat(tonic::Request::new(heartbeat.clone()))
+            .await
+            .unwrap();
+        let workers = get_workers(&endpoint).await;
+        let age = workers[0]["last_heartbeat_age_ms"].as_u64().unwrap();
+        assert_eq!(
+            workers,
+            json!([{
+                "id": "worker-b", "ip": "10.0.0.2", "grpc_port": 21100, "urpc_port": 22200,
+                "http_port": 19998, "tags": ["GRPC_NETTY"], "is_healthy": true,
+                "available": true, "status": "ACTIVE", "server_start_time": "1970-01-01T00:00:01Z",
+                "last_heartbeat_age_ms": age, "version": "0.30.0", "git_commit_id": "abc",
+                "memory": {"used_bytes": 512, "reserved_bytes": 16, "free_bytes": 4096},
+                "event_num_in_flush": 2, "storage": []
+            }])
+        );
+
+        heartbeat.status = ServerStatus::Decommissioning.into();
+        coordinator
+            .heartbeat(tonic::Request::new(heartbeat.clone()))
+            .await
+            .unwrap();
+        heartbeat.server_id.as_mut().unwrap().id = "worker-a".into();
+        heartbeat.status = ServerStatus::Active.into();
+        heartbeat.available_memory = 0;
+        heartbeat.storage_info.insert(
+            "/data".into(),
+            StorageInfo {
+                mount_point: "/data".into(),
+                capacity: 1024,
+                used_bytes: 64,
+                ..Default::default()
+            },
+        );
+        coordinator
+            .heartbeat(tonic::Request::new(heartbeat))
+            .await
+            .unwrap();
+        let workers = get_workers(&endpoint).await;
+        assert_eq!(workers.as_array().unwrap().len(), 2);
+        assert_eq!(workers[0]["id"], "worker-a");
+        assert_eq!(workers[0]["available"], false);
+        assert_eq!(workers[0]["storage"][0]["mount_point"], "/data");
+        assert_eq!(workers[0]["storage"][0]["used_bytes"], 64);
+        assert_eq!(workers[1]["status"], "DECOMMISSIONING");
+        assert_eq!(workers[1]["available"], false);
+    }
+
     #[tokio::test]
     async fn apps_endpoint_returns_aggregated_usage() {
         let manager = ApplicationManager::default();
-        let endpoint = routes(manager.clone());
-        let coordinator =
-            DefaultCoordinatorServer::new(&ClusterManager::new(&Config::default()), &manager);
+        let cluster = ClusterManager::new(&Config::default());
+        let endpoint = routes(manager.clone(), cluster.clone());
+        let coordinator = DefaultCoordinatorServer::new(&cluster, &manager);
         let response = endpoint
             .call(Request::builder().uri("/apps".parse().unwrap()).finish())
             .await
