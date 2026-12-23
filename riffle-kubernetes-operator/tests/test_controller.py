@@ -58,7 +58,7 @@ class RenderTests(unittest.TestCase):
     def test_local_disk_and_worker_identity(self) -> None:
         meta, spec = cluster()
         rendered = [obj.to_dict() for obj in resources(meta, spec)]
-        config = tomllib.loads(rendered[0]["data"]["worker.toml"])
+        config = tomllib.loads(rendered[1]["data"]["worker.toml"])
         self.assertEqual(
             config["coordinator_quorum"],
             [
@@ -119,13 +119,14 @@ class RenderTests(unittest.TestCase):
 
     def test_native_config_overrides_preserve_generated_siblings(self) -> None:
         meta, spec = cluster("config")
-        manifest = next(resources(meta, spec))
-        assert isinstance(manifest, ConfigMap) and manifest.data
-        coordinator = tomllib.loads(manifest.data["coordinator.toml"])
+        _, worker_map, coordinator_map, *_ = resources(meta, spec)
+        assert isinstance(worker_map, ConfigMap) and worker_map.data
+        assert isinstance(coordinator_map, ConfigMap) and coordinator_map.data
+        coordinator = tomllib.loads(coordinator_map.data["coordinator.toml"])
         self.assertEqual(coordinator["grpc_port"], 21000)
         self.assertEqual(coordinator["http_port"], 20020)
         self.assertEqual(coordinator["max_assignment_servers"], 1)
-        worker = tomllib.loads(manifest.data["worker.toml"])
+        worker = tomllib.loads(worker_map.data["worker.toml"])
         self.assertEqual(worker["runtime_config"]["read_thread_num"], 4)
         self.assertEqual(worker["runtime_config"]["http_thread_num"], 1)
         self.assertEqual(worker["memory_store"]["capacity"], "128M")
@@ -151,9 +152,10 @@ class RenderTests(unittest.TestCase):
                 "coordinator": {"image": "test", "config": options},
             }
         )
-        manifest = next(resources(meta, spec))
-        assert isinstance(manifest, ConfigMap) and manifest.data
+        manifests = (r for r in resources(meta, spec) if isinstance(r, ConfigMap))
         for component, port in (("worker", 21100), ("coordinator", 21000)):
+            manifest = next(manifests)
+            assert isinstance(manifest, ConfigMap) and manifest.data
             config = tomllib.loads(manifest.data[f"{component}.toml"])
             self.assertEqual(config["grpc_port"], port)
             self.assertEqual(config["new_table"], options["new_table"])
@@ -177,9 +179,9 @@ class RenderTests(unittest.TestCase):
     def test_independent_resources_and_no_toml_leak(self) -> None:
         meta, spec = cluster("resources")
         rendered = [obj.to_dict() for obj in resources(meta, spec)]
-        worker_config = tomllib.loads(rendered[0]["data"]["worker.toml"])
+        worker_config = tomllib.loads(rendered[1]["data"]["worker.toml"])
         self.assertEqual(worker_config["memory_store"]["capacity"], "751619276")
-        for config in rendered[0]["data"].values():
+        for config in rendered[1]["data"].values():
             self.assertNotIn("resources", tomllib.loads(config))
         coordinator, worker = [
             obj["spec"]["template"]["spec"]["containers"][0]["resources"] for obj in rendered[-2:]
@@ -244,7 +246,17 @@ class RenderTests(unittest.TestCase):
         rendered = [obj.to_dict() for obj in resources(meta, spec)]
         self.assertEqual(
             [manifest["kind"] for manifest in rendered],
-            ["ConfigMap", "Service", "Service", "Service", "Service", "StatefulSet", "StatefulSet"],
+            [
+                "ControllerRevision",
+                "ConfigMap",
+                "ConfigMap",
+                "Service",
+                "Service",
+                "Service",
+                "Service",
+                "StatefulSet",
+                "StatefulSet",
+            ],
         )
         coordinator = rendered[-2]["spec"]["template"]["spec"]
         self.assertEqual([v["name"] for v in coordinator["volumes"]], ["config"])
@@ -252,7 +264,7 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("volumeClaimTemplates", sts)
         pod = sts["template"]["spec"]
         self.assertEqual([c["name"] for c in pod["initContainers"]], ["wait-for-coordinator"])
-        paths = tomllib.loads(rendered[0]["data"]["worker.toml"])["localfile_store"]["data_paths"]
+        paths = tomllib.loads(rendered[1]["data"]["worker.toml"])["localfile_store"]["data_paths"]
         self.assertEqual(paths, ["/data/riffle-0", "/data/riffle-1"])
         for i, disk in enumerate(disks):
             assert isinstance(disk, EphemeralDisk)
@@ -286,7 +298,7 @@ class RenderTests(unittest.TestCase):
     def test_hostpaths_are_worker_only_and_match_toml_in_order(self) -> None:
         meta, spec = cluster("hostpath")
         rendered = [obj.to_dict() for obj in resources(meta, spec)]
-        config = tomllib.loads(rendered[0]["data"]["worker.toml"])
+        config = tomllib.loads(rendered[1]["data"]["worker.toml"])
         coordinator = rendered[-2]["spec"]["template"]["spec"]
         self.assertEqual([v["name"] for v in coordinator["volumes"]], ["config"])
         pod = rendered[-1]["spec"]["template"]["spec"]
@@ -465,7 +477,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_foreign_configmap_is_untouched(self) -> None:
         meta, spec = cluster()
-        manifest = list(resources(meta, spec))[0]
+        manifest = list(resources(meta, spec))[1]
         client = AsyncMock()
         client.get.return_value = ConfigMap.from_dict(
             {"metadata": {"ownerReferences": [owner("other")]}}

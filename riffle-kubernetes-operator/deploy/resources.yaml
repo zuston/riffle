@@ -3,7 +3,7 @@ kind: RiffleCluster
 metadata:
   name: resources-demo
 spec:
-  # Per-container resources are fixed at creation time. A limit without
+  # Worker resource changes trigger a blue-green upgrade. A limit without
   # a request sets the request for the same resource to that limit.
   coordinator:
     image: riffle-dev:local

@@ -231,10 +231,12 @@ class UpgradeSettings(SpecModel):
     startup_timeout: Duration = Field(default="30min", alias="startupTimeout")
     decommission_timeout: Duration = Field(default="1d", alias="decommissionTimeout")
     stable_period: Duration = Field(default="1min", alias="decommissionStablePeriod")
+    rollback_window: Duration | Literal["0s"] = Field(default="0s", alias="rollbackWindow")
 
 
 class WorkerSpec(ComponentSpec):
     upgrade: UpgradeSettings = Field(default_factory=UpgradeSettings)
+    revision_history_limit: int = Field(default=10, alias="revisionHistoryLimit", ge=1, le=100)
     protected: ClassVar[frozenset[str]] = ComponentSpec.protected | {
         "initial_unhealthy_status_enable",
         "decommission_auto_shutdown_enable",
@@ -342,10 +344,18 @@ class ClusterDisplay(TypedDict):
     registered: str
 
 
+class WorkerVersions(TypedDict):
+    currentRevision: int
+    lastAllocatedRevision: int
+    targetRevision: NotRequired[int]
+    targetHash: NotRequired[str]
+
+
 class ClusterStatus(TypedDict):
     observedGeneration: int
     phase: Literal["Ready", "Degraded", "Pending", "Blocked", "Upgrading"]
     upgrade: NotRequired[dict[str, object]]
+    worker: NotRequired[WorkerVersions]
     coordinatorEndpoint: str
     coordinatorEndpoints: list[str]
     availableCoordinators: int

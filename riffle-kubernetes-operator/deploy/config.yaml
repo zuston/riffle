@@ -3,7 +3,7 @@ kind: RiffleCluster
 metadata:
   name: config-demo
 spec:
-  # Native settings are fixed at creation time and stored in a ConfigMap.
+  # Coordinator settings are fixed. Worker changes trigger a blue-green upgrade.
   # Use nested YAML and native snake_case keys. Do not put secrets here.
   coordinator:
     image: riffle-dev:local

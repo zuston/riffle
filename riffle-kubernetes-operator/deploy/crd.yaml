@@ -24,6 +24,9 @@ spec:
         - {name: Coordinators, type: string, jsonPath: .status.display.coordinators}
         - {name: Workers, type: string, jsonPath: .status.display.workers}
         - {name: Registered, type: string, jsonPath: .status.display.registered}
+        - {name: Revision, type: integer, jsonPath: .status.worker.currentRevision}
+        - {name: Target, type: integer, jsonPath: .status.worker.targetRevision}
+        - {name: Direction, type: string, jsonPath: .status.upgrade.direction}
         - {name: Upgrade, type: string, jsonPath: .status.upgrade.phase}
         - {name: Decommissioned, type: integer, jsonPath: .status.upgrade.decommissionedWorkers}
         - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
@@ -38,9 +41,10 @@ spec:
                 !has(oldSelf.status) || !has(oldSelf.status.upgrade) ||
                 (self.spec.worker.replicas == oldSelf.spec.worker.replicas &&
                 (self.spec.worker.image == oldSelf.spec.worker.image ||
-                (oldSelf.status.upgrade.phase != 'Cleaning' &&
-                self.spec.worker.image == oldSelf.status.upgrade.fromImage)))
-              message: During an upgrade keep the current Worker count and image or revert to the previous image.
+                self.spec.worker.image == oldSelf.status.upgrade.fromImage ||
+                (has(oldSelf.status.upgrade.toImage) && self.spec.worker.image == oldSelf.status.upgrade.toImage)) &&
+                (oldSelf.status.upgrade.phase != 'Cleaning' || self.spec.worker == oldSelf.spec.worker))
+              message: Keep the Worker count fixed and use one of the two active images. Wait for cleanup before changing Workers.
           properties:
             spec:
               type: object
@@ -79,7 +83,8 @@ spec:
                         maxLength: 63
                         pattern: '^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$'
                       x-kubernetes-validations:
-                        - rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
+                        - &validNodeSelector
+                          rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
                           message: Use valid Kubernetes label keys.
                         - &immutableScheduling
                           rule: self == oldSelf
@@ -148,13 +153,15 @@ spec:
                       x-kubernetes-validations:
                         - rule: self == oldSelf
                           message: Resources are immutable. Create a new cluster to change them.
-                        - rule: >-
+                        - &checkCpu
+                          rule: >-
                             !has(self.requests.cpu) || !has(self.limits.cpu) ||
                             !isQuantity(string(self.requests.cpu)) || !isQuantity(string(self.limits.cpu)) ||
                             !quantity(string(self.requests.cpu)).isGreaterThan(quantity(string(self.limits.cpu)))
                           fieldPath: .requests.cpu
                           message: requests.cpu must not exceed limits.cpu.
-                        - rule: >-
+                        - &checkMemory
+                          rule: >-
                             !has(self.requests.memory) || !has(self.limits.memory) ||
                             !isQuantity(string(self.requests.memory)) || !isQuantity(string(self.limits.memory)) ||
                             !quantity(string(self.requests.memory)).isGreaterThan(quantity(string(self.limits.memory)))
@@ -207,14 +214,21 @@ spec:
                   type: object
                   required: [image, replicas]
                   x-kubernetes-validations:
-                    - rule: "self.image == oldSelf.image || self.replicas == oldSelf.replicas"
-                      message: Change the Worker image and replica count separately.
+                    - rule: >-
+                        self.replicas == oldSelf.replicas ||
+                        (self.image == oldSelf.image && self.config == oldSelf.config &&
+                        self.resources == oldSelf.resources && self.storage == oldSelf.storage &&
+                        self.nodeSelector == oldSelf.nodeSelector && self.tolerations == oldSelf.tolerations &&
+                        self.podAntiAffinity == oldSelf.podAntiAffinity &&
+                        self.topologySpreadConstraints == oldSelf.topologySpreadConstraints &&
+                        has(self.memoryCapacity) == has(oldSelf.memoryCapacity) &&
+                        (!has(self.memoryCapacity) || self.memoryCapacity == oldSelf.memoryCapacity) &&
+                        has(self.memoryCapacityRatio) == has(oldSelf.memoryCapacityRatio) &&
+                        (!has(self.memoryCapacityRatio) || self.memoryCapacityRatio == oldSelf.memoryCapacityRatio) &&
+                        has(self.disks) == has(oldSelf.disks) && (!has(self.disks) || self.disks == oldSelf.disks))
+                      message: Change Worker settings and replica count separately.
                     - rule: "!(has(self.memoryCapacity) && has(self.memoryCapacityRatio))"
                       message: memoryCapacity and memoryCapacityRatio are mutually exclusive.
-                    - rule: >-
-                        has(self.memoryCapacity) == has(oldSelf.memoryCapacity) &&
-                        has(self.memoryCapacityRatio) == has(oldSelf.memoryCapacityRatio)
-                      message: Worker memory settings are immutable.
                     - rule: >-
                         has(self.memoryCapacity) ||
                         !has(self.resources.requests.memory) || !has(self.resources.limits.memory) ||
@@ -241,14 +255,13 @@ spec:
                       message: Worker config.localfile_store requires MEMORY_LOCALFILE storage.
                     - rule: "!has(self.disks) || self.storage == 'MEMORY_LOCALFILE'"
                       message: Worker disks require MEMORY_LOCALFILE storage.
-                    - rule: "has(self.disks) == has(oldSelf.disks) && (!has(self.disks) || self.disks == oldSelf.disks)"
-                      message: Worker disks are immutable. Create a new cluster to change mounts.
                   properties:
                     image:
                       type: string
                       minLength: 1
                       pattern: '^\S+$'
                       description: Changing the image starts a blue-green upgrade of all Workers.
+                    revisionHistoryLimit: {type: integer, minimum: 1, maximum: 100}
                     upgrade:
                       type: object
                       default: {}
@@ -260,21 +273,30 @@ spec:
                           default: 30min
                         decommissionTimeout: {<<: *duration, default: 1d}
                         decommissionStablePeriod: {<<: *duration, default: 1min}
-                    nodeSelector: *nodeSelector
-                    tolerations: *tolerations
+                        rollbackWindow:
+                          type: string
+                          pattern: '^(0s|[1-9][0-9]{0,7}(ms|s|min|h|d))$'
+                    nodeSelector:
+                      <<: *nodeSelector
+                      x-kubernetes-validations: [*validNodeSelector]
+                    tolerations:
+                      <<: *tolerations
+                      x-kubernetes-validations: []
                     podAntiAffinity:
                       <<: *podAntiAffinity
                       default: disabled
-                    topologySpreadConstraints: *topologySpreadConstraints
-                    resources: *computeResources
+                      x-kubernetes-validations: []
+                    topologySpreadConstraints:
+                      <<: *topologySpreadConstraints
+                      x-kubernetes-validations: []
+                    resources:
+                      <<: *computeResources
+                      x-kubernetes-validations: [*checkCpu, *checkMemory]
                     config:
-                      description: Native worker TOML settings as nested YAML. Omit secrets.
+                      description: Native Worker TOML settings. Changes start a blue-green upgrade. Omit secrets.
                       type: object
                       default: {}
                       x-kubernetes-preserve-unknown-fields: true
-                      x-kubernetes-validations:
-                        - rule: self == oldSelf
-                          message: Worker config is immutable. Create a new cluster to change it.
                       not:
                         anyOf:
                           - {required: [grpc_port], properties: {grpc_port: {not: {}}}}
@@ -351,23 +373,14 @@ spec:
                       exclusiveMinimum: true
                       maximum: 1
                       exclusiveMaximum: true
-                      x-kubernetes-validations:
-                        - rule: self == oldSelf
-                          message: Worker memoryCapacityRatio is immutable.
                     memoryCapacity:
                       description: Fixed Riffle storage capacity instead of ratio sizing. Omit to enable memoryCapacityRatio.
                       type: string
                       pattern: '^[1-9][0-9]{0,4}[MG]$'
-                      x-kubernetes-validations:
-                        - rule: self == oldSelf
-                          message: Worker memory is immutable.
                     storage:
                       type: string
                       enum: [MEMORY, MEMORY_LOCALFILE]
                       default: MEMORY_LOCALFILE
-                      x-kubernetes-validations:
-                        - rule: self == oldSelf
-                          message: Worker storage is immutable.
                     disks:
                       description: Ordered Worker volumes. Omit for emptyDir. Each ephemeral entry requests a new PVC per Pod.
                       type: array
@@ -409,11 +422,23 @@ spec:
               properties:
                 observedGeneration: {type: integer, format: int64}
                 phase: {type: string}
+                worker:
+                  type: object
+                  properties:
+                    currentRevision: {type: integer, format: int64}
+                    lastAllocatedRevision: {type: integer, format: int64}
+                    targetRevision: {type: integer, format: int64}
+                    targetHash: {type: string}
                 upgrade:
                   type: object
                   required: [fromImage, phase]
                   x-kubernetes-preserve-unknown-fields: true
                   properties:
+                    direction: {type: string}
+                    fromRevision: {type: integer, format: int64}
+                    toRevision: {type: integer, format: int64}
+                    fromHash: {type: string}
+                    toHash: {type: string}
                     fromImage: {type: string}
                     toImage: {type: string}
                     phase: {type: string}
