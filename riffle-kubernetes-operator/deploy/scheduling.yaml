@@ -3,11 +3,12 @@ kind: RiffleCluster
 metadata:
   name: scheduling-demo
 spec:
-  image: riffle-dev:local
   coordinator:
+    image: riffle-dev:local
     nodeSelector:
       kubernetes.io/os: linux
   worker:
+    image: riffle-dev:local
     replicas: 2
     nodeSelector:
       kubernetes.io/os: linux

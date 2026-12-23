@@ -3,8 +3,10 @@ kind: RiffleCluster
 metadata:
   name: volume-demo
 spec:
-  image: riffle-dev:local
+  coordinator:
+    image: riffle-dev:local
   worker:
+    image: riffle-dev:local
     replicas: 2
     # Minikube's standard hostPath provisioner creates writable directories
     # on the primary node only. Remove this selector for a CSI StorageClass.

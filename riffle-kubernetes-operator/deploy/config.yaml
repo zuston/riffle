@@ -3,14 +3,15 @@ kind: RiffleCluster
 metadata:
   name: config-demo
 spec:
-  image: riffle-dev:local
   # Native settings are fixed at creation time and stored in a ConfigMap.
   # Use nested YAML and native snake_case keys. Do not put secrets here.
   coordinator:
+    image: riffle-dev:local
     config:
       assignment_strategy: basic
       max_assignment_servers: 1
   worker:
+    image: riffle-dev:local
     replicas: 2
     storage: MEMORY_LOCALFILE
     memoryCapacity: 128M

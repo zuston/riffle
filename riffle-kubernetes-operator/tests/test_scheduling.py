@@ -12,7 +12,9 @@ from resources import labels, pod_template
 
 class SchedulingTests(unittest.TestCase):
     def test_only_coordinators_require_distinct_hosts_by_default(self) -> None:
-        spec = ClusterSpec(image="test", worker=WorkerSpec(replicas=1))
+        spec = ClusterSpec(
+            coordinator=CoordinatorSpec(image="test"), worker=WorkerSpec(image="test", replicas=1)
+        )
         worker = pod_template("demo", spec, "worker").to_dict()["spec"]
         self.assertTrue(
             {"nodeSelector", "tolerations", "affinity", "topologySpreadConstraints"}.isdisjoint(
@@ -37,6 +39,7 @@ class SchedulingTests(unittest.TestCase):
     def test_independent_placement_and_cluster_scoped_selectors(self) -> None:
         example = yaml.safe_load(Path("deploy/scheduling.yaml").read_text())
         example["spec"]["coordinator"] = {
+            "image": "test",
             "replicas": 1,
             "nodeSelector": {
                 "cloud.google.com/compute-class": "control",
@@ -94,8 +97,9 @@ class SchedulingTests(unittest.TestCase):
     def test_strict_spread_and_default_toleration(self) -> None:
         spec = ClusterSpec.model_validate(
             {
-                "image": "test",
+                "coordinator": {"image": "test"},
                 "worker": {
+                    "image": "test",
                     "replicas": 1,
                     "nodeSelector": {"example.com/batch": ""},
                     "tolerations": [{"key": "pool", "value": "batch"}],
@@ -139,7 +143,7 @@ class SchedulingTests(unittest.TestCase):
             {"topologySpreadConstraints": [{"topologyKey": "rack", "labelSelector": {}}]},
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
-                CoordinatorSpec.model_validate(invalid)
+                CoordinatorSpec.model_validate({"image": "test", **invalid})
 
     def test_only_report_live_unschedulable_pods(self) -> None:
         pod = Pod.from_dict(

@@ -233,7 +233,7 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
     requests = {"cpu": "100m", "memory": default_memory, **compute.limits, **compute.requests}
     container = core.Container(
         name=component,
-        image=spec.image,
+        image=component_spec.image,
         imagePullPolicy="IfNotPresent",
         command=["riffle-server" if is_worker else "riffle-coordinator"],
         args=["--config", f"/etc/riffle/{component}.toml"],
@@ -275,7 +275,7 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
         pod.initContainers = [
             core.Container(
                 name="wait-for-coordinator",
-                image=spec.image,
+                image=container.image,
                 imagePullPolicy=container.imagePullPolicy,
                 securityContext=container.securityContext,
                 command=[
