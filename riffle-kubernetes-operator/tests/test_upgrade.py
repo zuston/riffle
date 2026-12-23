@@ -4,7 +4,7 @@ import tomllib
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from lightkube.models.meta_v1 import OwnerReference
 from lightkube.resources.apps_v1 import StatefulSet
@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from controller import retire
 from models import ClusterMetadata, ClusterSpec, UpgradeSettings, WorkerSpec
-from resources import REVISION, SPEC_HASH, resources, worker_config
+from resources import HTTP_PORT, REVISION, SPEC_HASH, resources, worker_config
 from upgrade import (
     Blocked,
     Peers,
@@ -210,6 +210,52 @@ class WorkerSpecTests(unittest.TestCase):
             pending("running", phase="Running"),
         ]
         self.assertEqual(never_started(pods), ["pulling", "unscheduled"])
+
+
+class WorkerAdminTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.peers = Peers(AsyncMock(), WorkerSpec(image="v1", replicas=1))
+        self.admin = f"http://worker:{HTTP_PORT}/admin"
+
+    async def test_activation_uses_plain_state(self) -> None:
+        with patch.object(self.peers, "get", side_effect=["UNHEALTHY", "OK"]) as get:
+            await self.peers.activate("worker")
+            self.assertEqual(
+                get.await_args_list,
+                [call(f"{self.admin}?get_state"), call(f"{self.admin}?update_state=ACTIVE")],
+            )
+
+    async def test_invalid_state_blocks_activation(self) -> None:
+        with patch.object(self.peers, "get", return_value="Uninitialized"):
+            with self.assertRaises(ValidationError):
+                await self.peers.activate("worker")
+
+    async def test_rollback_cancels_both_draining_and_idle_workers(self) -> None:
+        for state in ("DECOMMISSIONING", "DECOMMISSIONED"):
+            with (
+                patch.object(self.peers, "get", return_value=state),
+                patch.object(self.peers, "decommission") as rpc,
+            ):
+                await self.peers.activate("worker")
+                rpc.assert_not_awaited()
+                self.assertFalse(await self.peers.activate("worker", revert=True))
+                rpc.assert_awaited_once_with("worker", cancel=True)
+
+    async def test_decommission_requires_detailed_state(self) -> None:
+        detail = WorkerStatus(
+            state="DECOMMISSIONED",
+            active_applications=0,
+            inflight_requests=0,
+            received_bytes=10,
+            read_bytes=5,
+            safe_to_delete=True,
+        )
+        with patch.object(self.peers, "get", return_value=detail.model_dump_json()) as get:
+            self.assertEqual(await self.peers.status("worker"), detail)
+            get.assert_awaited_once_with(f"{self.admin}?get_state=detail")
+            get.return_value = "DECOMMISSIONED"
+            with self.assertRaises(ValidationError):
+                await self.peers.status("worker")
 
 
 class BlueGreenTests(unittest.IsolatedAsyncioTestCase):

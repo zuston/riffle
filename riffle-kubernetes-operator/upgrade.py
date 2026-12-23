@@ -254,11 +254,14 @@ def plan_revision(
     return WorkerPlan(revision, source, existing, state, plan)
 
 
+type WorkerState = Literal[
+    "ACTIVE", "HEALTHY", "CANCEL_DECOMMISSION", "UNHEALTHY", "DECOMMISSIONING", "DECOMMISSIONED"
+]
+
+
 class WorkerStatus(BaseModel):
     model_config = ConfigDict(strict=True)
-    state: Literal[
-        "ACTIVE", "HEALTHY", "CANCEL_DECOMMISSION", "UNHEALTHY", "DECOMMISSIONING", "DECOMMISSIONED"
-    ]
+    state: WorkerState
     active_applications: int
     inflight_requests: int
     received_bytes: int
@@ -282,6 +285,7 @@ class Registration(BaseModel):
     last_heartbeat_age_ms: int
 
 
+WORKER_STATE = TypeAdapter(WorkerState)
 REGISTRATIONS = TypeAdapter(list[Registration])
 type View = dict[str, Registration]
 type Fleet = dict[str, tuple[str, int]]  # Ready Pod IP -> (Pod UID, container restarts)
@@ -385,7 +389,8 @@ class Peers:
 
     async def activate(self, ip: str, *, revert: bool = False) -> bool:
         """Return True if already serving. After a change, wait for fresh heartbeats."""
-        state = (await self.status(ip)).state
+        data = await self.get(f"http://{ip}:{HTTP_PORT}/admin?get_state")
+        state = WORKER_STATE.validate_python(data.strip())
         if state == "UNHEALTHY":
             await self.set_state(ip, "ACTIVE")
         elif state in ("DECOMMISSIONING", "DECOMMISSIONED") and revert:
