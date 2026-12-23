@@ -14,6 +14,9 @@ rules:
   - apiGroups: [riffle.io]
     resources: [riffleclusters/status]
     verbs: [get, patch]
+  - apiGroups: [monitoring.coreos.com]
+    resources: [podmonitors]
+    verbs: [get, create, patch, delete]
   - apiGroups: [apps]
     # Detect Deployment-based clusters before changing their configuration.
     resources: [deployments]

@@ -8,6 +8,7 @@ from textwrap import dedent
 from typing import Literal
 
 import tomli_w
+from lightkube.generic_resource import GenericNamespacedResource, create_namespaced_resource
 from lightkube.models import apps_v1 as apps
 from lightkube.models import core_v1 as core
 from lightkube.models.meta_v1 import LabelSelector, ObjectMeta
@@ -20,11 +21,15 @@ from models import (
     ComponentSpec,
     EphemeralDisk,
     NativeConfig,
+    PodMonitorSpec,
     WorkerSpec,
     quantity_value,
 )
 
-type ManagedResource = ConfigMap | Service | StatefulSet | ControllerRevision
+PodMonitor = create_namespaced_resource("monitoring.coreos.com", "v1", "PodMonitor", "podmonitors")
+type ManagedResource = (
+    ConfigMap | Service | StatefulSet | ControllerRevision | GenericNamespacedResource
+)
 type Component = Literal["worker", "coordinator"]
 
 COORDINATOR_PORT = 21000
@@ -171,6 +176,49 @@ def runtime_hash(template: core.PodTemplateSpec, config: str | None = None) -> s
 
 def labels(name: str, component: str) -> dict[str, str]:
     return {"app.kubernetes.io/instance": name, "app.kubernetes.io/component": component}
+
+
+def pod_monitor(meta: ClusterMetadata, settings: PodMonitorSpec) -> GenericNamespacedResource:
+    # Select the cluster, never a particular revision. Draining Pods still serve existing apps.
+    return PodMonitor(
+        metadata=ObjectMeta(
+            name=f"{meta.name}-monitor", namespace=meta.namespace, labels=settings.labels
+        ),
+        spec={
+            "selector": {
+                "matchLabels": {"app.kubernetes.io/instance": meta.name},
+                "matchExpressions": [
+                    {
+                        "key": "app.kubernetes.io/component",
+                        "operator": "In",
+                        "values": ["worker", "coordinator"],
+                    }
+                ],
+            },
+            "podMetricsEndpoints": [
+                {
+                    "port": "http",
+                    "path": "/metrics",
+                    "interval": settings.interval,
+                    "relabelings": [
+                        {"targetLabel": "riffle_cluster", "replacement": meta.name},
+                        {"targetLabel": "managed_by", "replacement": "riffle-operator"},
+                        {
+                            "sourceLabels": [
+                                "__meta_kubernetes_pod_label_app_kubernetes_io_component"
+                            ],
+                            "targetLabel": "riffle_role",
+                        },
+                        {
+                            "sourceLabels": ["__meta_kubernetes_pod_label_riffle_io_revision"],
+                            "regex": "(.+)",
+                            "targetLabel": "revision",
+                        },
+                    ],
+                }
+            ],
+        },
+    )
 
 
 def field_env(name: str, field: str) -> core.EnvVar:

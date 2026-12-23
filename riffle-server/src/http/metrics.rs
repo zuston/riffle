@@ -16,10 +16,10 @@
 // under the License.
 
 use crate::http::Handler;
-use crate::metric::REGISTRY;
+use crate::metric::{ensure_custom_metrics, REGISTRY};
 use log::error;
 use poem::endpoint::make_sync;
-use poem::{get, RouteMethod};
+use poem::{get, Response, RouteMethod};
 
 pub struct MetricsHTTPHandler {}
 
@@ -33,40 +33,49 @@ impl Handler for MetricsHTTPHandler {
     fn get_route_method(&self) -> RouteMethod {
         get(make_sync(|_| {
             use prometheus::Encoder;
+            ensure_custom_metrics();
             let encoder = prometheus::TextEncoder::new();
 
             let mut buffer = Vec::new();
             if let Err(e) = encoder.encode(&REGISTRY.gather(), &mut buffer) {
                 error!("could not encode custom metrics: {:?}", e);
             };
-            let mut res = match String::from_utf8(buffer.clone()) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!("custom metrics could not be from_utf8'd: {:?}", e);
-                    String::default()
-                }
-            };
-            buffer.clear();
-
-            let mut buffer = Vec::new();
             if let Err(e) = encoder.encode(&prometheus::gather(), &mut buffer) {
                 error!("could not encode prometheus metrics: {:?}", e);
             };
-            let res_custom = match String::from_utf8(buffer.clone()) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!("prometheus metrics could not be from_utf8'd: {}", e);
-                    String::default()
-                }
-            };
-            buffer.clear();
-
-            res.push_str(&res_custom);
-            res
+            Response::builder()
+                .content_type(encoder.format_type())
+                .body(buffer)
         }))
     }
 
     fn get_route_path(&self) -> String {
         "/metrics".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poem::{Endpoint, Request};
+
+    #[tokio::test]
+    async fn repeated_scrapes_expose_traffic_without_a_push_reporter() {
+        let endpoint = MetricsHTTPHandler::default().get_route_method();
+        for _ in 0..2 {
+            let response = endpoint.call(Request::default()).await.unwrap();
+            assert_eq!(response.status(), poem::http::StatusCode::OK);
+            assert!(response.content_type().unwrap().starts_with("text/plain"));
+            let text = response.into_body().into_string().await.unwrap();
+            for name in ["total_received_data", "total_read_data"] {
+                let prefix = format!("{name} ");
+                assert_eq!(
+                    text.lines()
+                        .filter(|line| line.starts_with(&prefix))
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 }
