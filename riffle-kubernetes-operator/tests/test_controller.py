@@ -42,6 +42,19 @@ def owner(uid: str) -> dict[str, str | bool]:
 
 
 class RenderTests(unittest.TestCase):
+    def test_worker_init_containers_use_the_worker_image(self) -> None:
+        meta, spec = cluster("hostpath")
+        spec.coordinator.image = "registry.example.com/coordinator:v1"
+        spec.worker.image = "registry.example.com/server:v2"
+        coordinator = pod_template(meta.name, spec, "coordinator").to_dict()["spec"]
+        worker = pod_template(meta.name, spec, "worker").to_dict()["spec"]
+        self.assertEqual(coordinator["containers"][0]["image"], spec.coordinator.image)
+        self.assertEqual(worker["containers"][0]["image"], spec.worker.image)
+        self.assertEqual(
+            {c["name"]: c["image"] for c in worker["initContainers"]},
+            {"wait-for-coordinator": spec.worker.image, "prepare-disks": spec.worker.image},
+        )
+
     def test_local_disk_and_worker_identity(self) -> None:
         meta, spec = cluster()
         rendered = [obj.to_dict() for obj in resources(meta, spec)]

@@ -8,6 +8,30 @@ from models import ClusterSpec, CoordinatorSpec, EphemeralDisk, WorkerSpec
 
 
 class ModelTests(unittest.TestCase):
+    def test_required_component_images_match_crd(self) -> None:
+        crd = yaml.safe_load(Path("deploy/crd.yaml").read_text())
+        root = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
+        schema = root["properties"]["spec"]
+        self.assertNotIn("image", schema["properties"])
+        for name, model in (("coordinator", CoordinatorSpec), ("worker", WorkerSpec)):
+            component = schema["properties"][name]
+            self.assertIn(name, schema["required"])
+            self.assertIn("image", component["required"])
+            fields = {"replicas": 1} if name == "worker" else {}
+            with self.assertRaisesRegex(ValidationError, "image"):
+                model.model_validate(fields)
+            for image in (None, "", " ", "one two", 42):
+                with self.subTest(component=name, image=image), self.assertRaises(ValidationError):
+                    model.model_validate({**fields, "image": image})
+        with self.assertRaisesRegex(ValidationError, "Extra inputs"):
+            ClusterSpec.model_validate(
+                {
+                    "image": "shared",
+                    "coordinator": {"image": "control"},
+                    "worker": {"image": "data", "replicas": 2},
+                }
+            )
+
     def test_coordinator_defaults_and_placement(self) -> None:
         crd = yaml.safe_load(Path("deploy/crd.yaml").read_text())
         root = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
