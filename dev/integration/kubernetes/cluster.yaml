@@ -3,13 +3,14 @@ kind: RiffleCluster
 metadata:
   name: ci
 spec:
-  image: riffle-kind:ci
   coordinator:
+    image: riffle-kind:ci
     replicas: 2
     resources:
       requests: {cpu: 100m, memory: 256Mi}
       limits: {memory: 256Mi}
   worker:
+    image: riffle-kind:ci
     replicas: 2
     storage: MEMORY_LOCALFILE
     memoryCapacityRatio: 0.7
