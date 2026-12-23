@@ -526,6 +526,9 @@ pub struct Config {
     #[serde(default = "as_default_initial_unhealthy_status_enable")]
     pub initial_unhealthy_status_enable: bool,
 
+    /// Defaults to true. Set false when the operator controls process termination.
+    pub decommission_auto_shutdown_enable: Option<bool>,
+
     pub historical_apps_config: Option<HistoricalAppStoreConfig>,
 
     #[serde(default = "as_default_conf_reload_enable")]
