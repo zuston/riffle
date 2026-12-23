@@ -27,13 +27,15 @@ from resources import (
     REVISION,
     SPEC_HASH,
     ManagedResource,
+    config_name,
+    coordinator_config,
     coordinator_endpoints,
     coordinator_pod_hosts,
     labels,
     pod_template,
     resources,
+    runtime_hash,
     worker_config,
-    worker_hash,
 )
 from uniffle_pb2_grpc import CoordinatorServerStub
 from upgrade import (
@@ -119,16 +121,18 @@ async def ensure(
             raise Blocked(f"Refusing to overwrite ControllerRevision/{meta.name}")
         return current
     if isinstance(current, ConfigMap) and isinstance(desired, ConfigMap) and desired.immutable:
-        live_config = (current.data or {}).get("worker.toml")
         if (
             not current.immutable
-            or not live_config
+            or not current.data
             or not desired.data
+            or current.data.keys() != desired.data.keys()
             or (current.metadata.annotations or {}).get(SPEC_HASH)
             != (meta.annotations or {}).get(SPEC_HASH)
-            or tomllib.loads(live_config) != tomllib.loads(desired.data["worker.toml"])
+            or any(
+                tomllib.loads(current.data[k]) != tomllib.loads(v) for k, v in desired.data.items()
+            )
         ):
-            raise Blocked(f"Refusing to overwrite Worker ConfigMap/{meta.name}")
+            raise Blocked(f"Refusing to overwrite immutable ConfigMap/{meta.name}")
         return current
     if isinstance(current, StatefulSet) and isinstance(desired, StatefulSet):
         if (current.spec.replicas or 0) > (desired.spec.replicas or 0):
@@ -161,9 +165,22 @@ async def ensure(
                 namespace=owner.namespace,
                 patch_type=PatchType.MERGE,
             )
+        # Put the new template and its partition in the same write. Keep the
+        # gate across restarts until the replacement has recovered its registry.
+        strategy = desired.spec.updateStrategy
+        if desired.spec.replicas == 2 and strategy and strategy.rollingUpdate:
+            if partitioned(current) or runtime_hash(current.spec.template) != runtime_hash(
+                desired.spec.template
+            ):
+                strategy.rollingUpdate.partition = 1
     # Claim only our declared fields, on the exact version we checked above.
     meta.resourceVersion = current.metadata.resourceVersion
     return await client.apply(desired, force=True)
+
+
+def partitioned(sts: StatefulSet) -> bool:
+    strategy = sts.spec.updateStrategy
+    return bool(strategy and strategy.rollingUpdate and strategy.rollingUpdate.partition)
 
 
 async def registered_servers(endpoint: str) -> tuple[set[str], bool]:
@@ -174,13 +191,13 @@ async def registered_servers(endpoint: str) -> tuple[set[str], bool]:
         return {server.id for server in servers.servers}, service.available
 
 
-def worker_inventory(pods: list[Pod], owner_uid: str) -> tuple[int, int, set[str]]:
+def worker_inventory(pods: list[Pod], owner_uid: str | None) -> tuple[int, int, set[str]]:
     replicas = ready = 0
     worker_ids: set[str] = set()
     for pod in pods:
         if not pod.metadata or pod.metadata.deletionTimestamp or not pod.status:
             continue
-        if not owned_by(pod, owner_uid):
+        if owner_uid and not owned_by(pod, owner_uid):
             continue
         replicas += 1
         if any(c.type == "Ready" and c.status == "True" for c in pod.status.conditions or []):
@@ -206,6 +223,7 @@ def scheduling_failure(pod: Pod) -> str | None:
 
 type Reason = Literal[
     "StartingCoordinator",
+    "RollingCoordinator",
     "CoordinatorUnavailable",
     "CoordinatorDegraded",
     "WorkersRegistered",
@@ -240,7 +258,7 @@ def status_for(
         phase = "Degraded"
     elif result.reason == "WorkersRegistered":
         phase = "Ready"
-    elif result.reason == "Upgrading":
+    elif result.reason in ("Upgrading", "RollingCoordinator"):
         phase = "Upgrading"
     else:
         phase = "Blocked" if result.reason == "Blocked" else "Pending"
@@ -283,7 +301,9 @@ def status_for(
         status["worker"] = previous["worker"]
     if result.upgrade:
         status["upgrade"] = result.upgrade.model_dump(by_alias=True)
-    elif result.reason == "Blocked" and previous and previous.get("upgrade"):
+    elif (
+        result.reason in ("Blocked", "RollingCoordinator") and previous and previous.get("upgrade")
+    ):
         status["upgrade"] = {**previous["upgrade"], "stableSince": None, "fingerprint": None}
     return status
 
@@ -312,12 +332,9 @@ async def retire(
     )
 
 
-async def worker_revisions(
-    client: AsyncClient, meta: ClusterMetadata
-) -> tuple[list[Revision], str | None]:
+async def worker_revisions(client: AsyncClient, meta: ClusterMetadata) -> list[Revision]:
     """Pin old image-only StatefulSets to their actual config before any desired writes."""
     sets = []
-    shared = None
     async for obj in client.list(
         StatefulSet, namespace=meta.namespace, labels={**labels(meta.name, "worker")}
     ):
@@ -334,7 +351,7 @@ async def worker_revisions(
             ):
                 raise Blocked("Missing or foreign legacy Worker configuration")
             shared = cm.data["worker.toml"]
-            digest = worker_hash(obj.spec.template, shared)
+            digest = runtime_hash(obj.spec.template, shared)
             if rev.spec_hash and rev.spec_hash != digest:
                 raise Blocked("Legacy Worker configuration changed in place")
             if not rev.spec_hash:
@@ -354,7 +371,7 @@ async def worker_revisions(
         elif not rev.spec_hash or rev.config_map != f"{meta.name}-worker-config-r{rev.number}":
             raise Blocked(f"Unrecognized Worker configuration for {rev.name}")
         sets.append(rev)
-    return sets, shared
+    return sets
 
 
 async def prune_history(
@@ -380,6 +397,106 @@ async def prune_history(
         )
 
 
+async def coordinator_rollout(
+    client: AsyncClient,
+    meta: ClusterMetadata,
+    sts: StatefulSet,
+    endpoints: list[str],
+    sets: list[Revision],
+    was_rolling: bool,
+) -> Observation | None:
+    """Wait for the new Coordinator to learn the live fleet before replacing its peer."""
+    assert sts.metadata and sts.metadata.name
+    status = sts.status
+    ready = (status.readyReplicas or 0) if status else 0
+    updated = (status.updatedReplicas or 0) if status else 0
+    observed = bool(status and status.observedGeneration == sts.metadata.generation)
+    complete = bool(observed and status and status.currentRevision == status.updateRevision)
+    gated = partitioned(sts)
+    count = len(endpoints)
+    if complete and not gated and not was_rolling:
+        # Ordinary outages still report Degraded when the surviving peer can serve.
+        return None
+
+    message = (
+        f"Rolling Coordinator: {updated if observed else 0}/{count} updated, {ready}/{count} ready"
+    )
+    if not sets:
+        # A cluster edited during cold start has no Worker registrations to wait for.
+        if not gated:
+            return None
+        result = Observation(
+            "StartingCoordinator", message, endpoints=endpoints, ready_coordinators=ready
+        )
+    else:
+        pods = [
+            pod
+            async for pod in client.list(
+                Pod, namespace=meta.namespace, labels={**labels(meta.name, "worker")}
+            )
+            if any(owned_by(pod, rev.uid) and not rev.terminating for rev in sets)
+        ]
+        # Both fleets may be live during a Worker drain. Check all Ready Workers
+        # without waiting for a replacement fleet that has not started yet.
+        fleet = ready_fleet(pods)
+        live = [p for p in pods if p.status and p.status.podIP in fleet]
+        desired = max(len(live), sets[0].replicas)
+        result = await observe_workers(live, None, desired, endpoints)
+        if result.available != count:
+            message += f". {result.message}"
+        elif complete and not gated and ready == updated == count:
+            return None
+        result = replace(result, reason="RollingCoordinator", message=message)
+    if (
+        gated
+        and observed
+        and updated >= 1
+        and ready == count
+        and (not sets or result.available == count)
+    ):
+        await client.patch(
+            StatefulSet,
+            sts.metadata.name,
+            {
+                "metadata": {"resourceVersion": sts.metadata.resourceVersion},
+                "spec": {"updateStrategy": {"rollingUpdate": {"partition": 0}}},
+            },
+            namespace=meta.namespace,
+            patch_type=PatchType.MERGE,
+        )
+    return result
+
+
+async def prune_coordinator_configs(
+    client: AsyncClient, meta: ClusterMetadata, sts: StatefulSet
+) -> None:
+    """Remove superseded snapshots only once Kubernetes has finished the rollout."""
+    active = config_name(sts.spec.template)
+    if (
+        not active
+        or not sts.metadata
+        or not sts.status
+        or sts.status.observedGeneration != sts.metadata.generation
+        or sts.status.currentRevision != sts.status.updateRevision
+        or sts.status.readyReplicas != sts.spec.replicas
+        or sts.status.updatedReplicas != sts.spec.replicas
+    ):
+        return
+    async for cm in client.list(
+        ConfigMap, namespace=meta.namespace, labels={**labels(meta.name, "coordinator-config")}
+    ):
+        if (
+            cm.metadata
+            and cm.metadata.name
+            and cm.metadata.name.startswith(f"{meta.name}-coordinator-config-")
+            and cm.metadata.name != active
+            and cm.immutable
+            and owned_by(cm, meta.uid)
+            and not cm.metadata.deletionTimestamp
+        ):
+            await client.delete(ConfigMap, cm.metadata.name, namespace=meta.namespace)
+
+
 async def sync_cluster(
     client: AsyncClient,
     meta: ClusterMetadata,
@@ -387,6 +504,7 @@ async def sync_cluster(
     previous: Progress | None = None,
     activated: Fleet | None = None,
     versions: WorkerVersions | None = None,
+    was_rolling: bool = False,
 ) -> Observation:
     name, namespace = meta.name, meta.namespace
     desired = spec.worker.replicas
@@ -401,8 +519,8 @@ async def sync_cluster(
         raise Blocked("Legacy coordinator Deployment detected. Migrate to a new RiffleCluster.")
 
     endpoints = coordinator_endpoints(meta, spec.coordinator.replicas)
-    sets, shared = await worker_revisions(client, meta)
-    digest = worker_hash(pod_template(name, spec, "worker"), worker_config(meta, spec))
+    sets = await worker_revisions(client, meta)
+    digest = runtime_hash(pod_template(name, spec, "worker"), worker_config(meta, spec))
     history = {
         obj.revision: (obj.metadata.annotations or {}).get(SPEC_HASH)
         async for obj in client.list(
@@ -426,12 +544,25 @@ async def sync_cluster(
             desired_workers=desired,
             upgrade=plan.reservation,
         )
+    # Older clusters share one mutable ConfigMap with their original Workers.
+    # Reuse it unchanged until a different Coordinator configuration is requested.
+    shared = await get_or_none(client, ConfigMap, f"{name}-config", namespace)
+    legacy_coordinator = bool(
+        shared
+        and owned_by(shared, meta.uid)
+        and not (shared.metadata and shared.metadata.deletionTimestamp)
+        and shared.data
+        and shared.data.get("coordinator.toml")
+        and tomllib.loads(shared.data["coordinator.toml"])
+        == tomllib.loads(coordinator_config(spec))
+    )
     target = None
+    rolling = None
     for manifest in resources(
         meta,
         spec,
         revision,
-        shared_config=shared,
+        legacy_coordinator=legacy_coordinator,
         legacy_target=bool(plan.existing and plan.existing.config_map == f"{name}-config"),
     ):
         obj = await ensure(client, meta, manifest)
@@ -440,8 +571,15 @@ async def sync_cluster(
         if REVISION in (obj.metadata.labels or {}):
             target = Revision.read(obj)
             continue
-        # Gate cold start only. A failed coordinator must not hide the health
-        # of an existing Worker fleet or prevent probing the surviving peer.
+        rolling = await coordinator_rollout(client, meta, obj, endpoints, sets, was_rolling)
+        if rolling:
+            # Pause Worker replacements and scale-out, but still activate any
+            # restarted Workers. Otherwise the new Coordinator may never serve.
+            if source or not plan.existing or plan.existing.replicas != desired:
+                return rolling
+            target = plan.existing
+            break
+        await prune_coordinator_configs(client, meta, obj)
         ready_coordinators = (obj.status.readyReplicas or 0) if obj.status else 0
         if ready_coordinators != len(endpoints):
             if not sets:
@@ -475,7 +613,7 @@ async def sync_cluster(
         async for pod in client.list(Pod, namespace=namespace, labels={**labels(name, "worker")})
     ]
     observed = replace(
-        await observe_workers(pods, target.uid, desired, endpoints), worker=plan.versions
+        rolling or await observe_workers(pods, target.uid, desired, endpoints), worker=plan.versions
     )
     new = ready_fleet([p for p in pods if owned_by(p, target.uid)])
     progress = Progress.resume(source, target, previous) if source else None
@@ -544,6 +682,8 @@ async def sync_cluster(
         ) as exc:
             message = f"Worker lifecycle check failed: {exc}"
             if not progress:
+                if rolling:
+                    return replace(rolling, message=f"{rolling.message}. {message}")
                 return replace(observed, reason="WaitingForWorkers", message=message)
             progress.reset_window()
             if progress.phase == "Cleaning":
@@ -552,7 +692,7 @@ async def sync_cluster(
 
 
 async def observe_workers(
-    pods: list[Pod], worker_uid: str, desired: int, endpoints: list[str]
+    pods: list[Pod], worker_uid: str | None, desired: int, endpoints: list[str]
 ) -> Observation:
     async def probe(endpoint: str) -> tuple[set[str], bool] | None:
         try:
@@ -598,7 +738,7 @@ async def observe_workers(
             "WorkersRegistered", "All workers ready and registered with every coordinator"
         )
     for pod in pods:
-        if owned_by(pod, worker_uid) and (failure := scheduling_failure(pod)):
+        if (not worker_uid or owned_by(pod, worker_uid)) and (failure := scheduling_failure(pod)):
             return report("Unschedulable", failure)
     return report(
         "CoordinatorUnavailable" if all(r is None for r in results) else "WaitingForWorkers",
@@ -631,9 +771,12 @@ async def reconcile_spec(
             Progress.model_validate(last) if last else None,
             activated,
             previous.get("worker") if previous else None,
+            any(c["reason"] == "RollingCoordinator" for c in previous.get("conditions", []))
+            if previous
+            else False,
         )
     except tomllib.TOMLDecodeError as exc:
-        return Observation("Blocked", f"Invalid Worker TOML: {exc}")
+        return Observation("Blocked", f"Invalid configuration TOML: {exc}")
     except Blocked as exc:
         return Observation("Blocked", str(exc))
     except ApiError as exc:
