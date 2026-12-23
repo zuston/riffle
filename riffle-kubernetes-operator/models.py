@@ -2,7 +2,7 @@
 
 import re
 from decimal import Decimal, InvalidOperation
-from typing import Annotated, ClassVar, Literal, Self, TypedDict
+from typing import Annotated, ClassVar, Literal, NotRequired, Self, TypedDict
 
 from pydantic import (
     AfterValidator,
@@ -223,8 +223,21 @@ class CoordinatorSpec(ComponentSpec):
         return self
 
 
+type Duration = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,7}(ms|s|min|h|d)$")]
+
+
+class UpgradeSettings(SpecModel):
+    strategy: Literal["BlueGreen"] = "BlueGreen"
+    startup_timeout: Duration = Field(default="30min", alias="startupTimeout")
+    decommission_timeout: Duration = Field(default="1d", alias="decommissionTimeout")
+    stable_period: Duration = Field(default="1min", alias="decommissionStablePeriod")
+
+
 class WorkerSpec(ComponentSpec):
+    upgrade: UpgradeSettings = Field(default_factory=UpgradeSettings)
     protected: ClassVar[frozenset[str]] = ComponentSpec.protected | {
+        "initial_unhealthy_status_enable",
+        "decommission_auto_shutdown_enable",
         "urpc_port",
         "coordinator_quorum",
         "store_type",
@@ -331,7 +344,8 @@ class ClusterDisplay(TypedDict):
 
 class ClusterStatus(TypedDict):
     observedGeneration: int
-    phase: Literal["Ready", "Degraded", "Pending", "Blocked"]
+    phase: Literal["Ready", "Degraded", "Pending", "Blocked", "Upgrading"]
+    upgrade: NotRequired[dict[str, object]]
     coordinatorEndpoint: str
     coordinatorEndpoints: list[str]
     availableCoordinators: int

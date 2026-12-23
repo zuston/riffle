@@ -28,6 +28,7 @@ COORDINATOR_HTTP_PORT = 20020
 WORKER_PORT = 21100
 HTTP_PORT = 19998
 URPC_PORT = 22200
+REVISION = "riffle.io/revision"
 
 
 def coordinator_hosts(name: str, replicas: int) -> list[str]:
@@ -83,6 +84,8 @@ def worker_config(meta: ClusterMetadata, spec: ClusterSpec) -> str:
             for host in coordinator_pod_hosts(meta.name, spec.coordinator.replicas)
         ],
         "fallback_random_ports_enable": False,
+        "initial_unhealthy_status_enable": True,
+        "decommission_auto_shutdown_enable": False,
         "conf_reload_enable": False,
         "urpc_config": {"get_index_rpc_version": "V2"},
         "memory_store": {"capacity": worker.store_capacity},
@@ -300,7 +303,9 @@ def pod_template(name: str, spec: ClusterSpec, component: Component) -> core.Pod
     return core.PodTemplateSpec(metadata=ObjectMeta(labels=labels(name, component)), spec=pod)
 
 
-def resources(meta: ClusterMetadata, spec: ClusterSpec) -> Iterator[ManagedResource]:
+def resources(
+    meta: ClusterMetadata, spec: ClusterSpec, revision: int = 1
+) -> Iterator[ManagedResource]:
     """Render in dependency order. The controller waits for the coordinator before workers."""
     name = meta.name
 
@@ -350,13 +355,21 @@ def resources(meta: ClusterMetadata, spec: ClusterSpec) -> Iterator[ManagedResou
             template=pod_template(name, spec, "coordinator"),
         ),
     )
+    worker_meta = metadata("worker")
+    if revision > 1:
+        worker_meta.name = f"{name}-worker-r{revision}"
+    selector = {**labels(name, "worker"), REVISION: str(revision)}
+    worker_meta.labels = selector
+    template = pod_template(name, spec, "worker")
+    template.metadata = ObjectMeta(labels=selector)
     yield StatefulSet(
-        metadata=metadata("worker"),
+        metadata=worker_meta,
         spec=apps.StatefulSetSpec(
             serviceName=f"{name}-worker",
             replicas=spec.worker.replicas,
-            selector=LabelSelector(matchLabels=labels(name, "worker")),
+            podManagementPolicy="Parallel",
+            selector=LabelSelector(matchLabels=selector),
             updateStrategy=apps.StatefulSetUpdateStrategy(type="OnDelete"),
-            template=pod_template(name, spec, "worker"),
+            template=template,
         ),
     )

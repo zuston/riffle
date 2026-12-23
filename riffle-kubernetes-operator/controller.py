@@ -3,10 +3,11 @@
 import asyncio
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal
 
+import aiohttp
 import grpc
 import kopf
 from google.protobuf.empty_pb2 import Empty
@@ -16,19 +17,32 @@ from lightkube.generic_resource import create_namespaced_resource
 from lightkube.models.meta_v1 import OwnerReference
 from lightkube.resources.apps_v1 import Deployment, StatefulSet
 from lightkube.resources.core_v1 import Pod
+from lightkube.types import CascadeType
 from pydantic import ValidationError
 
 from models import ClusterMetadata, ClusterSpec, ClusterStatus, HostPathDisk
 from resources import (
     COORDINATOR_PORT,
-    URPC_PORT,
-    WORKER_PORT,
+    REVISION,
     ManagedResource,
     coordinator_endpoints,
+    coordinator_pod_hosts,
     labels,
     resources,
 )
 from uniffle_pb2_grpc import CoordinatorServerStub
+from upgrade import (
+    Blocked,
+    Fleet,
+    Peers,
+    Progress,
+    Revision,
+    advance,
+    batch,
+    ready_fleet,
+    select_revision,
+    worker_id,
+)
 
 GROUP, VERSION, PLURAL = "riffle.io", "v1alpha1", "riffleclusters"
 Cluster = create_namespaced_resource(GROUP, VERSION, "RiffleCluster", PLURAL)
@@ -48,10 +62,6 @@ async def startup(settings: kopf.OperatorSettings, memo: kopf.Memo, **_: object)
 async def cleanup(memo: kopf.Memo, **_: object) -> None:
     client: AsyncClient = memo["client"]
     await client.close()
-
-
-class Blocked(Exception):
-    """Refuse an unsafe mutation. Periodic reconciliation will check again."""
 
 
 async def get_or_none[T: NamespacedResource](
@@ -98,9 +108,15 @@ async def ensure(
         raise Blocked(f"{kind.__name__}/{meta.name} is terminating")
     if isinstance(current, StatefulSet) and isinstance(desired, StatefulSet):
         if (current.spec.replicas or 0) > (desired.spec.replicas or 0):
-            raise Blocked(
-                f"Refusing to shrink StatefulSet/{meta.name} before safe draining is available"
-            )
+            raise Blocked(f"Refusing to shrink StatefulSet/{meta.name} in place")
+        if REVISION in (meta.labels or {}) and (
+            (current.metadata.labels or {}).get(REVISION) != (meta.labels or {})[REVISION]
+            or not current.spec.template.spec
+            or not desired.spec.template.spec
+            or current.spec.template.spec.containers[0].image
+            != desired.spec.template.spec.containers[0].image
+        ):
+            raise Blocked(f"Refusing to replace Worker revision in place: {meta.name}")
     # Claim only our declared fields, on the exact version we checked above.
     meta.resourceVersion = current.metadata.resourceVersion
     return await client.apply(desired, force=True)
@@ -127,7 +143,7 @@ def worker_inventory(pods: list[Pod], owner_uid: str) -> tuple[int, int, set[str
             ready += 1
         if pod.status.podIP:
             # Keep in sync with riffle-server/src/util.rs::generate_worker_uid.
-            worker_ids.add(f"{pod.status.podIP}-{WORKER_PORT}-{URPC_PORT}")
+            worker_ids.add(worker_id(pod.status.podIP))
     return replicas, ready, worker_ids
 
 
@@ -152,6 +168,7 @@ type Reason = Literal[
     "WaitingForWorkers",
     "Unschedulable",
     "Blocked",
+    "Upgrading",
 ]
 
 
@@ -166,6 +183,7 @@ class Observation:
     available: int = 0
     ready_coordinators: int = 0
     desired_workers: int | None = None
+    upgrade: Progress | None = None
 
 
 def status_for(
@@ -177,6 +195,8 @@ def status_for(
         phase = "Degraded"
     elif result.reason == "WorkersRegistered":
         phase = "Ready"
+    elif result.reason == "Upgrading":
+        phase = "Upgrading"
     else:
         phase = "Blocked" if result.reason == "Blocked" else "Pending"
     value = "True" if phase in ("Ready", "Degraded") else "False"
@@ -187,7 +207,7 @@ def status_for(
     def progress(current: int, desired: int | None) -> str:
         return f"{current}/{desired}" if desired else "-"
 
-    return {
+    status: ClusterStatus = {
         "observedGeneration": meta.generation,
         "phase": phase,
         "coordinatorEndpoint": f"{meta.name}-coordinator:{COORDINATOR_PORT}",
@@ -212,10 +232,43 @@ def status_for(
             }
         ],
     }
+    if result.upgrade:
+        status["upgrade"] = result.upgrade.model_dump(by_alias=True)
+    elif result.reason == "Blocked" and previous and previous.get("upgrade"):
+        status["upgrade"] = {**previous["upgrade"], "stableSince": None, "fingerprint": None}
+    return status
+
+
+async def retire(
+    client: AsyncClient, meta: ClusterMetadata, source: Revision, target: Revision
+) -> None:
+    for expected in (source, target):
+        live = await client.get(StatefulSet, expected.name, namespace=meta.namespace)
+        if not owned_by(live, meta.uid) or Revision.read(live) != expected:
+            raise Blocked("Worker revision changed during cleanup")
+    parent = await client.get(Cluster, meta.name, namespace=meta.namespace)
+    if ClusterMetadata.model_validate(parent["metadata"]) != meta or parent["metadata"].get(
+        "deletionTimestamp"
+    ):
+        raise Blocked("Cluster changed during cleanup")
+    recorded = parent.get("status", {}).get("upgrade", {})
+    if (
+        recorded.get("phase") != "Cleaning"
+        or recorded.get("fromUid") != source.uid
+        or recorded.get("toUid") != target.uid
+    ):
+        raise Blocked("Upgrade changed during cleanup")
+    await client.delete(
+        StatefulSet, source.name, namespace=meta.namespace, cascade=CascadeType.FOREGROUND
+    )
 
 
 async def sync_cluster(
-    client: AsyncClient, meta: ClusterMetadata, spec: ClusterSpec
+    client: AsyncClient,
+    meta: ClusterMetadata,
+    spec: ClusterSpec,
+    previous: Progress | None = None,
+    activated: Fleet | None = None,
 ) -> Observation:
     name, namespace = meta.name, meta.namespace
     desired = spec.worker.replicas
@@ -230,20 +283,27 @@ async def sync_cluster(
         raise Blocked("Legacy coordinator Deployment detected. Migrate to a new RiffleCluster.")
 
     endpoints = coordinator_endpoints(meta, spec.coordinator.replicas)
-    worker_uid = None
-    for manifest in resources(meta, spec):
+    sets = []
+    async for obj in client.list(
+        StatefulSet, namespace=namespace, labels={**labels(name, "worker")}
+    ):
+        if not owned_by(obj, meta.uid):
+            raise Blocked("Worker StatefulSet belongs to another owner")
+        sets.append(Revision.read(obj))
+    revision, source = select_revision(sets, spec.worker)
+    target = None
+    for manifest in resources(meta, spec, revision):
         obj = await ensure(client, meta, manifest)
         if not isinstance(obj, StatefulSet) or not obj.metadata:
             continue
-        if obj.metadata.name == f"{name}-worker":
-            worker_uid = obj.metadata.uid
+        if REVISION in (obj.metadata.labels or {}):
+            target = Revision.read(obj)
             continue
         # Gate cold start only. A failed coordinator must not hide the health
         # of an existing Worker fleet or prevent probing the surviving peer.
         ready_coordinators = (obj.status.readyReplicas or 0) if obj.status else 0
         if ready_coordinators != len(endpoints):
-            existing = await get_or_none(client, StatefulSet, f"{name}-worker", namespace)
-            if existing is None:
+            if not sets:
                 async for pod in client.list(
                     Pod, namespace=namespace, labels={**labels(name, "coordinator")}
                 ):
@@ -262,14 +322,71 @@ async def sync_cluster(
                     ready_coordinators=ready_coordinators,
                     desired_workers=desired,
                 )
-    if not worker_uid:
+    if not target:
         raise Blocked("Worker StatefulSet missing UID")
 
     pods = [
         pod
         async for pod in client.list(Pod, namespace=namespace, labels={**labels(name, "worker")})
     ]
-    return await observe_workers(pods, worker_uid, desired, endpoints)
+    observed = await observe_workers(pods, target.uid, desired, endpoints)
+    new = ready_fleet([p for p in pods if owned_by(p, target.uid)])
+    progress = Progress.resume(source, target, previous) if source else None
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
+        peers = Peers(session, spec.worker)
+        try:
+            if not source or not progress:
+                # Only probe new or restarted containers during steady state.
+                pending = [
+                    ip
+                    for ip, identity in new.items()
+                    if not activated or activated.get(ip) != identity
+                ]
+                await batch(pending, peers.activate)
+                if activated is not None:
+                    activated.clear()
+                    activated.update(new)
+                return observed
+            if activated is not None:
+                activated.clear()
+            if source.terminating:
+                progress.phase = "Cleaning"
+                message = "Waiting for the old Worker StatefulSet to disappear"
+            else:
+                old = ready_fleet([p for p in pods if owned_by(p, source.uid)])
+                hosts = coordinator_pod_hosts(name, len(endpoints))
+                cleaning = progress.phase == "Cleaning"
+                message = await advance(
+                    peers,
+                    hosts,
+                    old,
+                    new,
+                    desired,
+                    spec.worker.upgrade,
+                    progress,
+                    datetime.now(UTC),
+                    quorum_ready=observed.reason == "WorkersRegistered",
+                )
+                # Persist cleanup intent before deleting. Check readiness, safety and
+                # traffic again on the following reconciliation.
+                if cleaning and progress.phase == "Cleaning":
+                    await retire(client, meta, source, target)
+                elif observed.reason == "Unschedulable":
+                    message += f". {observed.message}"
+        except (
+            Blocked,
+            aiohttp.ClientError,
+            TimeoutError,
+            grpc.aio.AioRpcError,
+            ValidationError,
+        ) as exc:
+            message = f"Worker lifecycle check failed: {exc}"
+            if not progress:
+                return replace(observed, reason="WaitingForWorkers", message=message)
+            progress.reset_window()
+            if progress.phase == "Cleaning":
+                progress.phase = "Decommissioning"
+    return replace(observed, reason="Upgrading", message=message, upgrade=progress)
 
 
 async def observe_workers(
@@ -328,7 +445,12 @@ async def observe_workers(
 
 
 async def reconcile_spec(
-    client: AsyncClient, meta: ClusterMetadata, raw_spec: object, logger: kopf.Logger
+    client: AsyncClient,
+    meta: ClusterMetadata,
+    raw_spec: object,
+    logger: kopf.Logger,
+    previous: ClusterStatus | None = None,
+    activated: Fleet | None = None,
 ) -> Observation:
     """Validate the untrusted API payload before touching any child resources."""
     try:
@@ -339,7 +461,10 @@ async def reconcile_spec(
         return Observation("Blocked", f"{path}: {error['msg']}")
 
     try:
-        return await sync_cluster(client, meta, spec)
+        last = previous.get("upgrade") if previous else None
+        return await sync_cluster(
+            client, meta, spec, Progress.model_validate(last) if last else None, activated
+        )
     except Blocked as exc:
         return Observation("Blocked", str(exc))
     except ApiError as exc:
@@ -352,7 +477,7 @@ async def reconcile_spec(
 @kopf.on.create(GROUP, VERSION, PLURAL)
 @kopf.on.resume(GROUP, VERSION, PLURAL)
 @kopf.on.update(GROUP, VERSION, PLURAL, field="spec")
-@kopf.timer(GROUP, VERSION, PLURAL, interval=10)
+@kopf.timer(GROUP, VERSION, PLURAL, interval=5)
 async def reconcile(
     name: str,
     namespace: str | None,
@@ -376,8 +501,13 @@ async def reconcile(
         ):
             return
         meta = ClusterMetadata.model_validate(cluster["metadata"])
-        result = await reconcile_spec(client, meta, cluster.get("spec"), logger)
         previous = cluster.get("status")
+        activated: Fleet = memo.setdefault("activated", {})
+        result = await reconcile_spec(
+            client, meta, cluster.get("spec"), logger, previous, activated
+        )
         status = status_for(meta, result, previous)
         if status != previous:
             patch.status.update(status)
+            if previous and previous.get("upgrade") and "upgrade" not in status:
+                patch.status["upgrade"] = None

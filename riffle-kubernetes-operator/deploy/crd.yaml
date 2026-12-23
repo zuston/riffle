@@ -24,6 +24,8 @@ spec:
         - {name: Coordinators, type: string, jsonPath: .status.display.coordinators}
         - {name: Workers, type: string, jsonPath: .status.display.workers}
         - {name: Registered, type: string, jsonPath: .status.display.registered}
+        - {name: Upgrade, type: string, jsonPath: .status.upgrade.phase}
+        - {name: Decommissioned, type: integer, jsonPath: .status.upgrade.decommissionedWorkers}
         - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
       schema:
         openAPIV3Schema:
@@ -32,6 +34,13 @@ spec:
           x-kubernetes-validations:
             - rule: "self.metadata.name.matches('^[a-z]([-a-z0-9]{0,46}[a-z0-9])?$')"
               message: Use a DNS label starting with a letter and at most 48 characters.
+            - rule: >-
+                !has(oldSelf.status) || !has(oldSelf.status.upgrade) ||
+                (self.spec.worker.replicas == oldSelf.spec.worker.replicas &&
+                (self.spec.worker.image == oldSelf.spec.worker.image ||
+                (oldSelf.status.upgrade.phase != 'Cleaning' &&
+                self.spec.worker.image == oldSelf.status.upgrade.fromImage)))
+              message: During an upgrade keep the current Worker count and image or revert to the previous image.
           properties:
             spec:
               type: object
@@ -44,14 +53,14 @@ spec:
                     - rule: "!has(self.podAntiAffinity) || self.podAntiAffinity == 'required' || (has(self.replicas) && self.replicas == 1)"
                       message: Two coordinators must run on distinct hosts with required podAntiAffinity.
                   properties:
-                    image: &image
+                    image:
                       type: string
                       minLength: 1
                       pattern: '^\S+$'
                       description: Image containing riffle-coordinator.
                       x-kubernetes-validations:
                         - rule: self == oldSelf
-                          message: Component images are immutable. Create a new cluster to change them.
+                          message: The Coordinator image is immutable.
                     replicas:
                       description: Default to two independent coordinators. Use one for single-node development.
                       type: integer
@@ -198,6 +207,8 @@ spec:
                   type: object
                   required: [image, replicas]
                   x-kubernetes-validations:
+                    - rule: "self.image == oldSelf.image || self.replicas == oldSelf.replicas"
+                      message: Change the Worker image and replica count separately.
                     - rule: "!(has(self.memoryCapacity) && has(self.memoryCapacityRatio))"
                       message: memoryCapacity and memoryCapacityRatio are mutually exclusive.
                     - rule: >-
@@ -234,8 +245,21 @@ spec:
                       message: Worker disks are immutable. Create a new cluster to change mounts.
                   properties:
                     image:
-                      <<: *image
-                      description: Image for riffle-server and Worker init containers.
+                      type: string
+                      minLength: 1
+                      pattern: '^\S+$'
+                      description: Changing the image starts a blue-green upgrade of all Workers.
+                    upgrade:
+                      type: object
+                      default: {}
+                      properties:
+                        strategy: {type: string, enum: [BlueGreen], default: BlueGreen}
+                        startupTimeout: &duration
+                          type: string
+                          pattern: '^[1-9][0-9]{0,7}(ms|s|min|h|d)$'
+                          default: 30min
+                        decommissionTimeout: {<<: *duration, default: 1d}
+                        decommissionStablePeriod: {<<: *duration, default: 1min}
                     nodeSelector: *nodeSelector
                     tolerations: *tolerations
                     podAntiAffinity:
@@ -260,6 +284,8 @@ spec:
                           - {required: [store_type], properties: {store_type: {not: {}}}}
                           - {required: [config_path], properties: {config_path: {not: {}}}}
                           - {required: [fallback_random_ports_enable], properties: {fallback_random_ports_enable: {not: {}}}}
+                          - {required: [initial_unhealthy_status_enable], properties: {initial_unhealthy_status_enable: {not: {}}}}
+                          - {required: [decommission_auto_shutdown_enable], properties: {decommission_auto_shutdown_enable: {not: {}}}}
                           - {required: [conf_reload_enable], properties: {conf_reload_enable: {not: {}}}}
                           - {required: [memory_store.capacity], properties: {memory_store.capacity: {not: {}}}}
                           - {required: [localfile_store.data_paths], properties: {localfile_store.data_paths: {not: {}}}}
@@ -283,6 +309,8 @@ spec:
                           nullable: true
                           x-kubernetes-validations: *protected
                         conf_reload_enable: *protectedFlag
+                        initial_unhealthy_status_enable: *protectedFlag
+                        decommission_auto_shutdown_enable: *protectedFlag
                         memory_store:
                           type: object
                           x-kubernetes-preserve-unknown-fields: true
@@ -381,6 +409,15 @@ spec:
               properties:
                 observedGeneration: {type: integer, format: int64}
                 phase: {type: string}
+                upgrade:
+                  type: object
+                  required: [fromImage, phase]
+                  x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    fromImage: {type: string}
+                    toImage: {type: string}
+                    phase: {type: string}
+                    decommissionedWorkers: {type: integer}
                 coordinatorEndpoint: {type: string}
                 coordinatorEndpoints:
                   description: Stable, namespace-qualified gRPC addresses in ordinal order. Configure clients with all entries.
