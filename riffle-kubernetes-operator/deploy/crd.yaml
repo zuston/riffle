@@ -61,10 +61,7 @@ spec:
                       type: string
                       minLength: 1
                       pattern: '^\S+$'
-                      description: Image containing riffle-coordinator.
-                      x-kubernetes-validations:
-                        - rule: self == oldSelf
-                          message: The Coordinator image is immutable.
+                      description: Changing the riffle-coordinator image starts a rolling update.
                     replicas:
                       description: Default to two independent coordinators. Use one for single-node development.
                       type: integer
@@ -83,19 +80,14 @@ spec:
                         maxLength: 63
                         pattern: '^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$'
                       x-kubernetes-validations:
-                        - &validNodeSelector
-                          rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
+                        - rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
                           message: Use valid Kubernetes label keys.
-                        - &immutableScheduling
-                          rule: self == oldSelf
-                          message: Scheduling settings are immutable. Create a new cluster to change them.
                     tolerations: &tolerations
                       description: Taints this component may tolerate on selected nodes.
                       type: array
                       maxItems: 64
                       default: []
                       x-kubernetes-list-type: atomic
-                      x-kubernetes-validations: [*immutableScheduling]
                       items:
                         type: object
                         properties:
@@ -121,7 +113,6 @@ spec:
                       type: string
                       enum: [disabled, preferred, required]
                       default: required
-                      x-kubernetes-validations: [*immutableScheduling]
                     topologySpreadConstraints: &topologySpreadConstraints
                       description: Spread matching Pods of this component and cluster across eligible topology domains.
                       type: array
@@ -129,7 +120,6 @@ spec:
                       default: []
                       x-kubernetes-list-type: map
                       x-kubernetes-list-map-keys: [topologyKey, whenUnsatisfiable]
-                      x-kubernetes-validations: [*immutableScheduling]
                       items:
                         type: object
                         required: [topologyKey]
@@ -151,17 +141,13 @@ spec:
                       type: object
                       default: {requests: {}, limits: {}}
                       x-kubernetes-validations:
-                        - rule: self == oldSelf
-                          message: Resources are immutable. Create a new cluster to change them.
-                        - &checkCpu
-                          rule: >-
+                        - rule: >-
                             !has(self.requests.cpu) || !has(self.limits.cpu) ||
                             !isQuantity(string(self.requests.cpu)) || !isQuantity(string(self.limits.cpu)) ||
                             !quantity(string(self.requests.cpu)).isGreaterThan(quantity(string(self.limits.cpu)))
                           fieldPath: .requests.cpu
                           message: requests.cpu must not exceed limits.cpu.
-                        - &checkMemory
-                          rule: >-
+                        - rule: >-
                             !has(self.requests.memory) || !has(self.limits.memory) ||
                             !isQuantity(string(self.requests.memory)) || !isQuantity(string(self.limits.memory)) ||
                             !quantity(string(self.requests.memory)).isGreaterThan(quantity(string(self.limits.memory)))
@@ -188,13 +174,10 @@ spec:
                                   message: Use a memory quantity of at least one byte.
                         limits: *computeQuantities
                     config:
-                      description: Native coordinator TOML settings as nested YAML. Omit secrets.
+                      description: Native Coordinator TOML settings. Changes start a rolling update. Omit secrets.
                       type: object
                       default: {}
                       x-kubernetes-preserve-unknown-fields: true
-                      x-kubernetes-validations:
-                        - rule: self == oldSelf
-                          message: Coordinator config is immutable. Create a new cluster to change it.
                       # CEL skips explicit null. For each reserved key also reject the
                       # case where it is present but has no non-null value.
                       not:
@@ -276,22 +259,13 @@ spec:
                         rollbackWindow:
                           type: string
                           pattern: '^(0s|[1-9][0-9]{0,7}(ms|s|min|h|d))$'
-                    nodeSelector:
-                      <<: *nodeSelector
-                      x-kubernetes-validations: [*validNodeSelector]
-                    tolerations:
-                      <<: *tolerations
-                      x-kubernetes-validations: []
+                    nodeSelector: *nodeSelector
+                    tolerations: *tolerations
                     podAntiAffinity:
                       <<: *podAntiAffinity
                       default: disabled
-                      x-kubernetes-validations: []
-                    topologySpreadConstraints:
-                      <<: *topologySpreadConstraints
-                      x-kubernetes-validations: []
-                    resources:
-                      <<: *computeResources
-                      x-kubernetes-validations: [*checkCpu, *checkMemory]
+                    topologySpreadConstraints: *topologySpreadConstraints
+                    resources: *computeResources
                     config:
                       description: Native Worker TOML settings. Changes start a blue-green upgrade. Omit secrets.
                       type: object

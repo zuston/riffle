@@ -3,8 +3,8 @@ kind: RiffleCluster
 metadata:
   name: resources-demo
 spec:
-  # Worker resource changes trigger a blue-green upgrade. A limit without
-  # a request sets the request for the same resource to that limit.
+  # Resource changes roll Coordinators and start blue-green upgrades for Workers.
+  # A limit without a request sets the request for the same resource to that limit.
   coordinator:
     image: riffle-dev:local
     resources:

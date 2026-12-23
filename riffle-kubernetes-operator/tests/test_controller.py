@@ -2,10 +2,11 @@ import logging
 import os
 import tomllib
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import grpc
 import yaml
+from lightkube.models.apps_v1 import StatefulSetStatus
 from lightkube.models.meta_v1 import ObjectMeta
 from lightkube.resources.apps_v1 import Deployment, StatefulSet
 from lightkube.resources.core_v1 import ConfigMap, Pod
@@ -13,15 +14,19 @@ from lightkube.resources.core_v1 import ConfigMap, Pod
 from controller import (
     Blocked,
     Observation,
+    coordinator_rollout,
     ensure,
     observe_workers,
+    partitioned,
+    prune_coordinator_configs,
     reconcile_spec,
     status_for,
     sync_cluster,
     worker_inventory,
 )
 from models import ClusterMetadata, ClusterSpec, EphemeralDisk, HostPathDisk
-from resources import pod_template, resources, worker_config
+from resources import config_name, pod_template, resources, worker_config
+from upgrade import Revision
 
 
 def cluster(example: str = "example") -> tuple[ClusterMetadata, ClusterSpec]:
@@ -99,6 +104,9 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(sts["serviceName"], "demo-coordinator")
             self.assertEqual(sts["replicas"], count)
             self.assertEqual(sts["podManagementPolicy"], "Parallel")
+            self.assertEqual(
+                sts["updateStrategy"], {"type": "RollingUpdate", "rollingUpdate": {"partition": 0}}
+            )
             container = sts["template"]["spec"]["containers"][0]
             self.assertEqual(container["lifecycle"]["preStop"]["sleep"]["seconds"], 8)
             hosts = [f"demo-coordinator-{i}" for i in range(count)]
@@ -116,6 +124,29 @@ class RenderTests(unittest.TestCase):
                 tomllib.loads(worker_config(meta, spec))["coordinator_quorum"],
                 [f"{host}.demo-coordinator:21000" for host in hosts],
             )
+
+    def test_coordinator_changes_are_isolated_from_worker_revisions(self) -> None:
+        meta, spec = cluster()
+        spec.coordinator.config = {"max_assignment_servers": 2, "assignment_strategy": "basic"}
+        original = [r.to_dict() for r in resources(meta, spec)]
+        spec.coordinator.config = dict(reversed(list(spec.coordinator.config.items())))
+        reordered = [r.to_dict() for r in resources(meta, spec)]
+        self.assertEqual(reordered[2]["metadata"], original[2]["metadata"])
+        self.assertEqual(reordered[-2], original[-2])
+        spec.coordinator.config["max_assignment_servers"] = 1
+        updated = [r.to_dict() for r in resources(meta, spec)]
+        for index in (0, 1, -1):
+            self.assertEqual(original[index], updated[index])
+        cm = updated[2]
+        self.assertTrue(cm["immutable"])
+        self.assertNotEqual(cm["metadata"]["name"], original[2]["metadata"]["name"])
+        pod = updated[-2]["spec"]["template"]["spec"]
+        self.assertEqual(pod["volumes"][0]["configMap"]["name"], cm["metadata"]["name"])
+        self.assertEqual(updated[-2]["metadata"], original[-2]["metadata"])
+        legacy = list(resources(meta, spec, legacy_coordinator=True))
+        self.assertFalse(any(r.metadata and r.metadata.name == "demo-config" for r in legacy))
+        assert isinstance(legacy[-2], StatefulSet)
+        self.assertEqual(config_name(legacy[-2].spec.template), "demo-config")
 
     def test_native_config_overrides_preserve_generated_siblings(self) -> None:
         meta, spec = cluster("config")
@@ -450,6 +481,147 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status["display"]["registered"], f"{registered}/2")
                 self.assertEqual(status["coordinatorEndpoints"], endpoints)
                 self.assertEqual(status["conditions"][0]["status"], "True" if count else "False")
+
+
+class CoordinatorRolloutTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.meta, self.spec = cluster()
+        self.client = AsyncMock()
+        self.sts = self.coordinator()
+        assert self.sts.metadata
+        self.sts.metadata.generation = 2
+        self.sts.metadata.resourceVersion = "42"
+        self.client.get.return_value = self.sts
+
+    def coordinator(self) -> StatefulSet:
+        sts = list(resources(self.meta, self.spec))[-2]
+        assert isinstance(sts, StatefulSet) and sts.metadata
+        sts.metadata.ownerReferences = ObjectMeta.from_dict(
+            {"ownerReferences": [owner(self.meta.uid)]}
+        ).ownerReferences
+        return sts
+
+    async def test_template_and_partition_change_together(self) -> None:
+        async def apply() -> bool:
+            await ensure(self.client, self.meta, self.coordinator())
+            return partitioned(self.client.apply.await_args.args[0])
+
+        self.assertFalse(await apply())
+        self.spec.coordinator.image = "v2"
+        self.assertTrue(await apply())
+        self.spec.coordinator.image = "riffle-dev:local"
+        self.spec.coordinator.config = {"max_assignment_servers": 1}
+        self.assertTrue(await apply())
+        self.spec.coordinator.config = {}
+        self.spec.coordinator.node_selector = {"pool": "test"}
+        self.assertTrue(await apply())
+        self.spec.coordinator.node_selector = {}
+        self.spec.coordinator.resources.requests = {"cpu": "250m"}
+        self.assertTrue(await apply())
+
+    async def test_partition_survives_restart_until_registration_and_service_recover(self) -> None:
+        strategy = self.sts.spec.updateStrategy
+        assert strategy and strategy.rollingUpdate
+        strategy.rollingUpdate.partition = 1
+        await ensure(self.client, self.meta, self.coordinator())
+        self.assertTrue(partitioned(self.client.apply.await_args.args[0]))
+        status = StatefulSetStatus(
+            replicas=2,
+            currentRevision="old",
+            updateRevision="new",
+            observedGeneration=2,
+            readyReplicas=2,
+            updatedReplicas=1,
+        )
+        self.sts.status = status
+        workers = [Revision("demo-worker", "w", 1, "v1", 1, False, "hash", "config")]
+        pod = Pod.from_dict(
+            {
+                "metadata": {"uid": "pod", "ownerReferences": [owner("w")]},
+                "status": {
+                    "podIP": "10.0.0.1",
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            }
+        )
+        self.client.list = MagicMock()
+        self.client.list.return_value.__aiter__.return_value = [pod]
+        servers = {"10.0.0.1-21100-22200"}
+        good = (servers, True)
+
+        async def observe(peer: tuple[set[str], bool]) -> Observation | None:
+            with patch("controller.registered_servers", side_effect=[good, peer]):
+                return await coordinator_rollout(
+                    self.client, self.meta, self.sts, ["a", "b"], workers, True
+                )
+
+        status.observedGeneration = 1
+        await observe(good)
+        status.observedGeneration = 2
+        status.updatedReplicas = 0
+        await observe(good)
+        status.updatedReplicas = 1
+        status.readyReplicas = 1
+        await observe(good)
+        status.readyReplicas = 2
+        await observe((set(), True))
+        result = await observe((servers, False))
+        assert result
+        self.assertEqual(result.reason, "RollingCoordinator")
+        report = status_for(self.meta, result, None)
+        self.assertEqual(report["phase"], "Upgrading")
+        self.assertEqual(report["conditions"][0]["status"], "False")
+        self.assertNotIn("upgrade", report)
+        self.client.patch.assert_not_awaited()
+        await observe(good)
+        self.client.patch.assert_awaited_once()
+        self.assertEqual(
+            self.client.patch.await_args.args[2],
+            {
+                "metadata": {"resourceVersion": "42"},
+                "spec": {"updateStrategy": {"rollingUpdate": {"partition": 0}}},
+            },
+        )
+        strategy.rollingUpdate.partition = 0
+        status.updatedReplicas = 2
+        status.currentRevision = "new"
+        self.assertIsNotNone(await observe((set(), False)))
+        self.assertIsNone(await observe(good))
+
+    async def test_prune_only_superseded_owned_snapshots(self) -> None:
+        def snapshot(limit: int, uid: str) -> ConfigMap:
+            self.spec.coordinator.config = {"max_assignment_servers": limit}
+            cm = list(resources(self.meta, self.spec))[2]
+            assert isinstance(cm, ConfigMap) and cm.metadata
+            cm.metadata.ownerReferences = ObjectMeta.from_dict(
+                {"ownerReferences": [owner(uid)]}
+            ).ownerReferences
+            return cm
+
+        old = snapshot(1, self.meta.uid)
+        foreign = snapshot(2, "other")
+        active = snapshot(3, self.meta.uid)
+        sts = self.coordinator()
+        assert sts.metadata and old.metadata
+        sts.metadata.generation = 2
+        sts.status = StatefulSetStatus(
+            replicas=2,
+            observedGeneration=2,
+            currentRevision="new",
+            updateRevision="new",
+            readyReplicas=2,
+            updatedReplicas=2,
+        )
+        self.client.list = MagicMock()
+        self.client.list.return_value.__aiter__.return_value = [active, foreign, old]
+        sts.status.currentRevision = "old"
+        await prune_coordinator_configs(self.client, self.meta, sts)
+        self.client.delete.assert_not_awaited()
+        sts.status.currentRevision = "new"
+        await prune_coordinator_configs(self.client, self.meta, sts)
+        self.client.delete.assert_awaited_once_with(
+            ConfigMap, old.metadata.name, namespace=self.meta.namespace
+        )
 
 
 class GuardTests(unittest.IsolatedAsyncioTestCase):

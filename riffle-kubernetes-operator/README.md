@@ -26,9 +26,9 @@ and reports health in `status`. Spark sends no shuffle data through the operator
 
 For a cluster named `demo`, startup works as follows.
 
-1. The operator writes `demo-config` for the Coordinators and an immutable
-   `demo-worker-config-r1` for the Workers. Each group mounts its configuration
-   under `/etc/riffle`. The operator also creates the Services.
+1. The operator creates the Services and two immutable ConfigMaps,
+   `demo-coordinator-config-<hash>` and `demo-worker-config-r1`. Each group
+   mounts its configuration under `/etc/riffle`.
 2. The `demo-coordinator` StatefulSet starts two Coordinators in parallel on
    distinct hosts. Each gets a stable ClusterIP Service, `demo-coordinator-0`
    or `demo-coordinator-1`, for client connections.
@@ -143,8 +143,8 @@ riffle_kubectl get deployment riffle-operator
 
 ## Deploy a RiffleCluster
 
-Choose the demo or customize a manifest. Coordinator settings are fixed at
-creation. Workers support [blue-green upgrades](#upgrade-workers) and
+Choose the demo or customize a manifest. Coordinators use [rolling
+updates](#upgrade-coordinators). Workers support [blue-green upgrades](#upgrade-workers) and
 [independent scale-out](#add-workers).
 
 Both image fields are required. They can point to different builds or to the
@@ -402,7 +402,7 @@ connected Coordinator knows about five of the ten requested Workers.
 | Ready | All Workers are ready. Every Coordinator is serving and has all desired Workers registered. |
 | Degraded | All Workers are ready and at least one Coordinator can serve the full fleet. The Ready condition stays true. |
 | Pending | Startup is in progress, Workers are missing or no Coordinator can serve the full fleet. |
-| Upgrading | Worker counts refer to the target revision. DIRECTION shows Forward or Rollback. DECOMMISSIONED counts drained Workers in the outgoing revision. |
+| Upgrading | The Ready condition gives the Coordinator rollout progress or Worker upgrade step. DIRECTION and DECOMMISSIONED refer only to Worker upgrades. |
 | Blocked | Check the condition message for a configuration, ownership or migration issue. |
 
 For automation, compare `status.observedGeneration` with `metadata.generation`.
@@ -450,6 +450,42 @@ riffle_kubectl get rifflecluster "$CLUSTER" --watch
 
 Wait for `Ready` with `WORKERS` and `REGISTERED` both at `3/3`. Press Ctrl-C
 to stop watching.
+
+### Upgrade Coordinators
+
+Apply the updated CRD and RBAC and deploy the new operator before changing
+the cluster. Changes to the Coordinator image, native configuration, CPU,
+memory or placement always roll the existing StatefulSet. The replica count
+stays fixed. Use a distinct image tag or digest for each build.
+
+For example, edit the image in your saved manifest and reapply it. To change
+only the maximum number of Workers per assignment, use
+
+```sh
+riffle_kubectl patch rifflecluster "$CLUSTER" --type=merge \
+  -p '{"spec":{"coordinator":{"config":{"max_assignment_servers":1}}}}'
+riffle_kubectl get rifflecluster "$CLUSTER" -o json | jq '.status | {phase, conditions}'
+riffle_kubectl get pods -l "app.kubernetes.io/instance=$CLUSTER" --watch
+```
+
+With two replicas, Kubernetes replaces ordinal 1 first. The operator holds
+the StatefulSet partition at 1 until both Pods are ready and both gRPC
+endpoints can serve the registered Workers. It then releases ordinal 0.
+An operator restart resumes from the StatefulSet. With **one replica**,
+assignments are unavailable while that Coordinator restarts. Clients
+should use every address in `status.coordinatorEndpoints` and retry failures.
+
+During the rollout the Ready condition reports `RollingCoordinator`.
+Worker replacement, cleanup and scale-out wait for the Coordinators.
+Changing only Coordinator settings keeps the Worker revision, Pods and
+shuffle blocks in place. Wait for `Ready` at the requested generation before
+the next change. If a Pod fails to start, inspect its logs and restore the
+previous image or configuration in the manifest.
+
+Each distinct Coordinator TOML gets its own ConfigMap. The old Pods keep
+their mounted files until replaced. The operator removes obsolete snapshots
+after the rollout. Existing clusters can continue using `demo-config` while
+its settings match. The operator leaves this shared ConfigMap untouched.
 
 ### Upgrade Workers
 
@@ -562,7 +598,7 @@ retired revision. That starts a fresh upgrade with a new number.
 
 ### Replace or remove a cluster
 
-For a new Coordinator image, immutable setting change or migration from a legacy Coordinator
+To change the Coordinator count or migrate from a legacy Coordinator
 Deployment, create a second `RiffleCluster` with a different name. Verify its
 status and point **new jobs** at its quorum. Keep the previous cluster until
 all jobs using it finish. Then delete only the retired resource, for example
@@ -583,4 +619,12 @@ on failure. Omit `--restart-operator` to leave the operator running throughout.
 ```sh
 .venv/bin/python -m tests.worker_upgrade --context "$CTX" --namespace "$NS" \
   --image "$RIFFLE_IMAGE" --restart-operator
+```
+
+Use two compatible image references to verify the Coordinator rollout order,
+Worker Pod identities and gRPC assignment counts before and after a config change.
+
+```sh
+.venv/bin/python -m tests.coordinator_upgrade --context "$CTX" --namespace "$NS" \
+  --image "$RIFFLE_IMAGE" --new-image "$NEW_COORDINATOR_IMAGE"
 ```

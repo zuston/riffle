@@ -112,8 +112,26 @@ def worker_config(meta: ClusterMetadata, spec: ClusterSpec) -> str:
     return render_config(config, worker.config)
 
 
-def worker_hash(template: core.PodTemplateSpec, config: str) -> str:
-    """Compare effective settings, including pre-upgrade StatefulSets with API defaults."""
+def coordinator_config(spec: ClusterSpec) -> str:
+    return render_config(
+        {"grpc_port": COORDINATOR_PORT, "http_port": COORDINATOR_HTTP_PORT}, spec.coordinator.config
+    )
+
+
+def config_name(template: core.PodTemplateSpec) -> str | None:
+    assert template.spec
+    return next(
+        (
+            v.configMap.name
+            for v in template.spec.volumes or []
+            if v.name == "config" and v.configMap
+        ),
+        None,
+    )
+
+
+def runtime_hash(template: core.PodTemplateSpec, config: str | None = None) -> str:
+    """Compare effective Pod settings, ignoring Kubernetes defaults and quantity formatting."""
     pod = template.spec
     assert pod is not None
     container = pod.containers[0]
@@ -134,7 +152,9 @@ def worker_hash(template: core.PodTemplateSpec, config: str) -> str:
     # Kubernetes normalizes e.g. 1000m to 1. Compare quantities by value.
     runtime = {
         "image": container.image,
-        "config": tomllib.loads(config),
+        # A Worker revision is allocated before its ConfigMap name is known.
+        # Coordinator templates already reference a content-addressed ConfigMap.
+        "config": tomllib.loads(config) if config is not None else config_name(template),
         "disks": disks,
         "resources": {
             section: {k: str(quantity_value(v).normalize()) for k, v in amounts.items()}
@@ -350,7 +370,7 @@ def resources(
     spec: ClusterSpec,
     revision: int = 1,
     *,
-    shared_config: str | None = None,
+    legacy_coordinator: bool = False,
     legacy_target: bool = False,
 ) -> Iterator[ManagedResource]:
     """Render in dependency order. The controller waits for the coordinator before workers."""
@@ -363,7 +383,7 @@ def resources(
 
     template = pod_template(name, spec, "worker")
     config = worker_config(meta, spec)
-    digest = worker_hash(template, config)
+    digest = runtime_hash(template, config)
     yield ControllerRevision(
         metadata=ObjectMeta(
             name=f"{name}-worker-r{revision}",
@@ -390,13 +410,20 @@ def resources(
         assert template.spec and template.spec.volumes and template.spec.volumes[0].configMap
         template.spec.volumes[0].configMap.name = config_meta.name
 
-    coordinator = render_config(
-        {"grpc_port": COORDINATOR_PORT, "http_port": COORDINATOR_HTTP_PORT}, spec.coordinator.config
-    )
-    data = {"coordinator.toml": coordinator}
-    if shared_config is not None:
-        data["worker.toml"] = shared_config
-    yield ConfigMap(metadata=metadata("config"), data=data)
+    coordinator = pod_template(name, spec, "coordinator")
+    if not legacy_coordinator:
+        toml = coordinator_config(spec)
+        checksum = hashlib.sha256(
+            json.dumps(tomllib.loads(toml), sort_keys=True).encode()
+        ).hexdigest()
+        config_meta = metadata("coordinator-config")
+        config_meta.name = f"{name}-coordinator-config-{checksum[:16]}"
+        config_meta.annotations = {SPEC_HASH: checksum}
+        yield ConfigMap(metadata=config_meta, data={"coordinator.toml": toml}, immutable=True)
+        assert (
+            coordinator.spec and coordinator.spec.volumes and coordinator.spec.volumes[0].configMap
+        )
+        coordinator.spec.volumes[0].configMap.name = config_meta.name
     for component, port in (("coordinator", COORDINATOR_PORT), ("worker", WORKER_PORT)):
         yield Service(
             metadata=metadata(component),
@@ -425,7 +452,11 @@ def resources(
             replicas=spec.coordinator.replicas,
             podManagementPolicy="Parallel",
             selector=LabelSelector(matchLabels=labels(name, "coordinator")),
-            template=pod_template(name, spec, "coordinator"),
+            updateStrategy=apps.StatefulSetUpdateStrategy(
+                type="RollingUpdate",
+                rollingUpdate=apps.RollingUpdateStatefulSetStrategy(partition=0),
+            ),
+            template=coordinator,
         ),
     )
     worker_meta = metadata("worker")
