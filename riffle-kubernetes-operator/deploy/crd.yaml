@@ -352,6 +352,7 @@ spec:
                           type: object
                           x-kubernetes-preserve-unknown-fields: true
                         urpc_config: *table
+                        metrics: *table
                     replicas:
                       type: integer
                       minimum: 1

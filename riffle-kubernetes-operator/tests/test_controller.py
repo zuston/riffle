@@ -150,6 +150,29 @@ class RenderTests(unittest.TestCase):
         assert isinstance(legacy[-2], StatefulSet)
         self.assertEqual(config_name(legacy[-2].spec.template), "demo-config")
 
+    def test_worker_metrics_default_and_overrides(self) -> None:
+        meta, spec = cluster()
+        self.assertFalse(spec.monitoring.pod_monitor.enabled)
+        _, worker_map, coordinator_map, *_ = resources(meta, spec)
+        assert isinstance(worker_map, ConfigMap) and worker_map.data
+        assert isinstance(coordinator_map, ConfigMap) and coordinator_map.data
+        self.assertEqual(tomllib.loads(worker_map.data["worker.toml"])["metrics"], {})
+        self.assertNotIn("metrics", tomllib.loads(coordinator_map.data["coordinator.toml"]))
+        self.assertNotIn("metrics", spec.worker.config)
+
+        metrics = {
+            "push_gateway_endpoint": "http://pushgateway:9091",
+            "push_interval_sec": 15,
+            "labels": {"team": "rss"},
+        }
+        spec = ClusterSpec.model_validate(
+            {
+                "worker": {"image": "test", "replicas": 1, "config": {"metrics": metrics}},
+                "coordinator": {"image": "test"},
+            }
+        )
+        self.assertEqual(tomllib.loads(worker_config(meta, spec))["metrics"], metrics)
+
     def test_native_config_overrides_preserve_generated_siblings(self) -> None:
         meta, spec = cluster("config")
         _, worker_map, coordinator_map, *_ = resources(meta, spec)
