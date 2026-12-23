@@ -50,6 +50,8 @@ class WorkerSpecTests(unittest.TestCase):
         for key in ("initial_unhealthy_status_enable", "decommission_auto_shutdown_enable"):
             with self.assertRaises(ValidationError):
                 WorkerSpec.model_validate({"image": "a", "replicas": 1, "config": {key: True}})
+        with self.assertRaisesRegex(ValidationError, "metrics must be a nested object"):
+            WorkerSpec.model_validate({"image": "a", "replicas": 1, "config": {"metrics": False}})
 
     def test_separate_pod_selectors_and_managed_lifecycle(self) -> None:
         meta = ClusterMetadata(name="demo", uid="cluster", namespace="ns", generation=1)
@@ -114,6 +116,7 @@ class WorkerSpecTests(unittest.TestCase):
             base, digest(replicas=5, revisionHistoryLimit=1, upgrade={"rollbackWindow": "1h"})
         )
         self.assertEqual(base, digest(config={"runtime_config": {"read_thread_num": 2}}))
+        self.assertEqual(base, digest(config={"metrics": {}}))
         self.assertEqual(digest(config={"b": 2, "a": 1}), digest(config={"a": 1, "b": 2}))
         self.assertEqual(
             digest(resources={"limits": {"cpu": "1000m"}}), digest(resources={"limits": {"cpu": 1}})
@@ -121,6 +124,7 @@ class WorkerSpecTests(unittest.TestCase):
         for override in (
             {"image": "v2"},
             {"config": {"runtime_config": {"read_thread_num": 4}}},
+            {"config": {"metrics": {"push_gateway_endpoint": "http://pushgateway:9091"}}},
             {"resources": {"requests": {"cpu": "500m"}}},
             {"memoryCapacityRatio": 0.5},
             {"memoryCapacity": "64M"},

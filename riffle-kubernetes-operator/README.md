@@ -449,10 +449,11 @@ independently of cluster readiness. The operator retries automatically.
 `PodMonitorReady=True` confirms resource reconciliation. Check `up` in
 Prometheus for actual scrape health.
 
-Workers expose read and write counters at `/metrics` on the named `http`
-port (`19998`) without a Pushgateway.
-Older Workers may require `spec.worker.config.metrics: {}` for traffic counters.
-Adding that native setting starts a Worker upgrade.
+The operator includes an empty `[metrics]` table in the default Worker TOML.
+This exposes read and write counters at `/metrics` on the named `http` port
+(`19998`) even when the PodMonitor is disabled. A Pushgateway is used only
+if you set `spec.worker.config.metrics.push_gateway_endpoint`. Changes to
+the effective Worker TOML trigger a blue-green upgrade.
 
 Prometheus discovers Pods by cluster and component across all live revisions.
 The Worker label `revision` comes from `riffle.io/revision`. During a drain

@@ -251,7 +251,7 @@ class WorkerSpec(ComponentSpec):
         "config_path",
     }
     tables: ClassVar[frozenset[str]] = frozenset(
-        {"memory_store", "localfile_store", "runtime_config", "urpc_config"}
+        {"memory_store", "localfile_store", "runtime_config", "urpc_config", "metrics"}
     )
 
     replicas: int = Field(ge=1, le=1000)

@@ -227,7 +227,9 @@ def main() -> None:
 
     def check_config(pod: str, expected: int) -> None:
         config = kube("exec", pod, "-c", "worker", "--", "cat", "/etc/riffle/worker.toml")
-        assert tomllib.loads(config)["runtime_config"]["read_thread_num"] == expected
+        worker = tomllib.loads(config)
+        assert worker["runtime_config"]["read_thread_num"] == expected
+        assert worker["metrics"] == {}, worker["metrics"]
 
     def check_scrapes(*revisions: int) -> None:
         if not args.prometheus_pod:

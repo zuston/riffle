@@ -97,6 +97,8 @@ def worker_config(meta: ClusterMetadata, spec: ClusterSpec) -> str:
         "initial_unhealthy_status_enable": True,
         "decommission_auto_shutdown_enable": False,
         "conf_reload_enable": False,
+        # An empty [metrics] table registers Worker counters without enabling Pushgateway.
+        "metrics": {},
         "urpc_config": {"get_index_rpc_version": "V2"},
         "memory_store": {"capacity": worker.store_capacity},
         "runtime_config": {
