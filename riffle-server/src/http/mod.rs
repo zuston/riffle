@@ -32,7 +32,7 @@ use crate::http::profile_cpu::ProfileCpuHandler;
 use crate::runtime::manager::RuntimeManager;
 
 use crate::app_manager::AppManagerRef;
-use crate::http::admin::{AdminHandler, DecommissionHandler};
+use crate::http::admin::AdminHandler;
 use crate::http::apps::{AppsHandler, AppsNumberHandler};
 use crate::http::historical_apps::HistoricalAppsHandler;
 use crate::http::profile_heap::ProfileHeapHandler;
@@ -92,7 +92,6 @@ fn new_server() -> Box<PoemHTTPServer> {
     server.register_handler(AppsNumberHandler::default());
     server.register_handler(HistoricalAppsHandler::default());
     server.register_handler(AdminHandler::default());
-    server.register_handler(DecommissionHandler);
 
     Box::new(server)
 }

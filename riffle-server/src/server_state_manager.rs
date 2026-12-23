@@ -11,7 +11,7 @@ use crate::util;
 use clap::ValueEnum;
 use log::{info, warn};
 use once_cell::sync::OnceCell;
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -156,21 +156,6 @@ impl ServerStateManager {
         self.state.read().clone()
     }
 
-    // Hold this guard through registration so an accepted application cannot appear
-    // after the heartbeat has observed zero applications and finished decommission.
-    pub(crate) fn registration_guard(&self) -> Option<RwLockReadGuard<'_, ServerState>> {
-        let state = self.state.read();
-        if !self.auto_shutdown
-            && matches!(
-                *state,
-                ServerState::DECOMMISSIONING | ServerState::DECOMMISSIONED
-            )
-        {
-            return None;
-        }
-        Some(state)
-    }
-
     fn idle(&self) -> bool {
         self.app_manager_ref.get_app_count() == 0
             && GAUGE_GRPC_REQUEST_QUEUE_SIZE.get() == 0
@@ -307,22 +292,33 @@ mod tests {
                 .status
         };
 
+        let unregister = |id: &str| {
+            runtime.wait(apps.purge(&PurgeReason::APP_LEVEL_EXPLICIT_UNREGISTER(
+                ApplicationId::from(id),
+            )))
+        };
+
         assert_eq!(register("existing"), 0);
         manager.as_state(ServerState::DECOMMISSIONING, TransitionReason::ADMIN_GRPC);
         assert_eq!(manager.get_server_status(), ServerStatus::Decommissioning);
-        assert_ne!(register("late"), 0);
+        assert_eq!(register("during-drain"), 0);
+        unregister("existing")?;
+        assert_eq!(manager.get_server_status(), ServerStatus::Decommissioning);
         let status = manager.decommission_status();
         assert_eq!(status.active_applications, 1);
         assert!(!status.safe_to_delete);
 
-        runtime.wait(apps.purge(&PurgeReason::APP_LEVEL_EXPLICIT_UNREGISTER(
-            ApplicationId::from("existing"),
-        )))?;
+        unregister("during-drain")?;
         assert_eq!(manager.get_server_status(), ServerStatus::Decommissioned);
         manager.as_state(ServerState::DECOMMISSIONING, TransitionReason::ADMIN_GRPC);
         assert_eq!(manager.get_state(), ServerState::DECOMMISSIONED);
         assert!(manager.decommission_status().safe_to_delete);
-        assert_ne!(register("late"), 0);
+
+        assert_eq!(register("after-drain"), 0);
+        assert!(!manager.decommission_status().safe_to_delete);
+        unregister("after-drain")?;
+        assert!(manager.decommission_status().safe_to_delete);
+
         manager.as_state(
             ServerState::CANCEL_DECOMMISSION,
             TransitionReason::ADMIN_GRPC,

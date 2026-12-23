@@ -244,12 +244,6 @@ impl ShuffleServer for DefaultShuffleServer {
         &self,
         request: Request<ShuffleRegisterRequest>,
     ) -> Result<Response<ShuffleRegisterResponse>, Status> {
-        let Some(_guard) = self.server_state_manager.registration_guard() else {
-            return Ok(Response::new(ShuffleRegisterResponse {
-                status: StatusCode::NO_REGISTER.into(),
-                ret_msg: "Worker is decommissioning".into(),
-            }));
-        };
         let inner = request.into_inner();
         // todo: fast fail when hdfs is enabled but empty remote storage info.
         let remote_storage_info = inner.remote_storage.map(|x| RemoteStorageConfig::from(x));
