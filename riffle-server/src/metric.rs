@@ -34,6 +34,7 @@ use prometheus::{
     Registry,
 };
 use std::collections::HashMap;
+use std::sync::Once;
 use std::time::Duration;
 
 const DEFAULT_BUCKETS: &[f64] = &[
@@ -1022,6 +1023,12 @@ pub static IO_SCHEDULER_READ_WAIT: Lazy<IntGaugeVec> =
 pub static IO_SCHEDULER_APPEND_WAIT: Lazy<IntGaugeVec> =
     Lazy::new(|| register_int_gauge_vec!("append_wait", "append_wait", &["root"]).unwrap());
 
+// Both the HTTP endpoint and the optional push reporter use this registry.
+pub(crate) fn ensure_custom_metrics() {
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(register_custom_metrics);
+}
+
 fn register_custom_metrics() {
     REGISTRY
         .register(Box::new(DEADLOCK_SIGNAL.clone()))
@@ -1402,14 +1409,10 @@ const VERSION: &str = "version";
 pub struct MetricService;
 impl MetricService {
     pub fn init(config: &Config, runtime_manager: RuntimeManager) {
-        if config.metrics.is_none() {
-            info!("Metrics config is not found. Disable this");
+        let Some(cfg) = config.metrics.clone() else {
             return;
-        }
-
-        register_custom_metrics();
-
-        let cfg = config.metrics.clone().unwrap();
+        };
+        ensure_custom_metrics();
 
         let push_gateway_endpoint = cfg.push_gateway_endpoint;
         if let Some(ref _endpoint) = push_gateway_endpoint {

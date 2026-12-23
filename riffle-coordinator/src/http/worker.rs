@@ -18,8 +18,8 @@
 use crate::cluster::server_node::{ServerStatus, ShuffleServerNode, StorageInfo};
 use crate::cluster::ClusterManagerRef;
 use chrono::{DateTime, Utc};
-use poem::handler;
 use poem::web::{Data, Json};
+use poem::{handler, Response};
 use serde::Serialize;
 use std::time::Instant;
 
@@ -95,4 +95,19 @@ pub(super) async fn workers(Data(manager): Data<&ClusterManagerRef>) -> Json<Vec
         .collect();
     workers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     Json(workers)
+}
+
+#[handler]
+pub(super) async fn metrics(Data(manager): Data<&ClusterManagerRef>) -> Response {
+    let (registered, available) = manager.worker_counts();
+    Response::builder()
+        .content_type("text/plain; version=0.0.4; charset=utf-8")
+        .body(format!(
+            "# HELP riffle_coordinator_registered_workers Workers with a live heartbeat.\n\
+             # TYPE riffle_coordinator_registered_workers gauge\n\
+             riffle_coordinator_registered_workers {registered}\n\
+             # HELP riffle_coordinator_available_workers Live workers available for new assignments.\n\
+             # TYPE riffle_coordinator_available_workers gauge\n\
+             riffle_coordinator_available_workers {available}\n"
+        ))
 }

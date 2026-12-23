@@ -193,6 +193,25 @@ spec:
                             - rule: "false"
                               message: This field is protected by the operator.
                         http_port: *protectedPort
+                monitoring:
+                  type: object
+                  properties:
+                    podMonitor:
+                      description: Manage one namespaced PodMonitor for all live Worker revisions and Coordinators.
+                      type: object
+                      properties:
+                        enabled: {type: boolean, default: false}
+                        interval:
+                          type: string
+                          default: 20s
+                          pattern: '^[1-9][0-9]{0,3}(ms|s|m|h|d)$'
+                        labels:
+                          description: Metadata labels for matching the Prometheus podMonitorSelector.
+                          type: object
+                          additionalProperties: *labelValue
+                          x-kubernetes-validations:
+                            - rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
+                              message: Use valid Kubernetes label keys.
                 worker:
                   type: object
                   required: [image, replicas]

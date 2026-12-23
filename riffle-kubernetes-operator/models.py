@@ -324,13 +324,24 @@ class WorkerSpec(ComponentSpec):
         return self
 
 
+class PodMonitorSpec(SpecModel):
+    enabled: bool = False
+    interval: str = Field(default="20s", pattern=r"^[1-9][0-9]{0,3}(ms|s|m|h|d)$")
+    labels: dict[LabelKey, LabelValue] = Field(default_factory=dict)
+
+
+class MonitoringSpec(SpecModel):
+    pod_monitor: PodMonitorSpec = Field(default_factory=PodMonitorSpec, alias="podMonitor")
+
+
 class ClusterSpec(SpecModel):
     coordinator: CoordinatorSpec
     worker: WorkerSpec
+    monitoring: MonitoringSpec = Field(default_factory=MonitoringSpec)
 
 
-class ReadyCondition(TypedDict):
-    type: Literal["Ready"]
+class ClusterCondition(TypedDict):
+    type: Literal["Ready", "PodMonitorReady"]
     status: Literal["True", "False"]
     reason: str
     message: str
@@ -363,4 +374,4 @@ class ClusterStatus(TypedDict):
     readyReplicas: int
     registeredReplicas: int
     display: ClusterDisplay
-    conditions: list[ReadyCondition]
+    conditions: list[ClusterCondition]

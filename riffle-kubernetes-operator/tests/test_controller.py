@@ -6,8 +6,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import grpc
 import yaml
+from lightkube import ApiError
 from lightkube.models.apps_v1 import StatefulSetStatus
-from lightkube.models.meta_v1 import ObjectMeta
+from lightkube.models.meta_v1 import ObjectMeta, Status
 from lightkube.resources.apps_v1 import Deployment, StatefulSet
 from lightkube.resources.core_v1 import ConfigMap, Pod
 
@@ -19,13 +20,14 @@ from controller import (
     observe_workers,
     partitioned,
     prune_coordinator_configs,
+    reconcile_monitor,
     reconcile_spec,
     status_for,
     sync_cluster,
     worker_inventory,
 )
-from models import ClusterMetadata, ClusterSpec, EphemeralDisk, HostPathDisk
-from resources import config_name, pod_template, resources, worker_config
+from models import ClusterMetadata, ClusterSpec, EphemeralDisk, HostPathDisk, PodMonitorSpec
+from resources import PodMonitor, config_name, pod_monitor, pod_template, resources, worker_config
 from upgrade import Revision
 
 
@@ -622,6 +624,123 @@ class CoordinatorRolloutTests(unittest.IsolatedAsyncioTestCase):
         self.client.delete.assert_awaited_once_with(
             ConfigMap, old.metadata.name, namespace=self.meta.namespace
         )
+
+
+class PodMonitorTests(unittest.IsolatedAsyncioTestCase):
+    def test_monitor_settings_do_not_change_workload_or_history(self) -> None:
+        meta, spec = cluster()
+        before = [obj.to_dict() for obj in resources(meta, spec)]
+        spec.monitoring.pod_monitor = PodMonitorSpec.model_validate(
+            {"enabled": True, "interval": "1m", "labels": {"team": "rss"}}
+        )
+        self.assertEqual([obj.to_dict() for obj in resources(meta, spec)], before)
+        monitor = pod_monitor(meta, spec.monitoring.pod_monitor).to_dict()
+        self.assertEqual(monitor["metadata"]["labels"], {"team": "rss"})
+        selector = monitor["spec"]["selector"]
+        self.assertEqual(selector["matchLabels"], {"app.kubernetes.io/instance": "demo"})
+        self.assertEqual(selector["matchExpressions"][0]["values"], ["worker", "coordinator"])
+        (endpoint,) = monitor["spec"]["podMetricsEndpoints"]
+        self.assertEqual(
+            (endpoint["port"], endpoint["path"], endpoint["interval"]), ("http", "/metrics", "1m")
+        )
+        for settings in ({"interval": "0s"}, {"interval": "1min"}, {"labels": {"bad key": "rss"}}):
+            with self.assertRaises(ValueError):
+                PodMonitorSpec.model_validate(settings)
+
+    async def test_reconcile_lifecycle(self) -> None:
+        meta, spec = cluster()
+        settings = spec.monitoring.pod_monitor
+        client = AsyncMock()
+        self.assertIsNone(await reconcile_monitor(client, meta, settings, None))
+        self.assertFalse(client.mock_calls)
+        settings.enabled = True
+        client.get.return_value = None
+        synced = await reconcile_monitor(client, meta, settings, None)
+        assert synced
+        self.assertEqual(synced["status"], "True")
+        created = client.create.await_args.args[0].to_dict()
+        self.assertEqual(created["metadata"]["ownerReferences"][0]["uid"], meta.uid)
+        (role_selector,) = created["spec"]["selector"]["matchExpressions"]
+        self.assertEqual(role_selector["key"], "app.kubernetes.io/component")
+        self.assertEqual(role_selector["operator"], "In")
+        self.assertEqual(role_selector["values"], ["worker", "coordinator"])
+        created["metadata"]["resourceVersion"] = "7"
+        client.get.return_value = PodMonitor.from_dict(created)
+        previous = status_for(meta, Observation("WorkersRegistered", "ok", monitor=synced), None)
+        settings.interval = "30s"
+        self.assertEqual(await reconcile_monitor(client, meta, settings, previous), synced)
+        applied = client.apply.await_args.args[0].to_dict()
+        self.assertEqual(applied["metadata"]["resourceVersion"], "7")
+        self.assertEqual(applied["spec"]["podMetricsEndpoints"][0]["interval"], "30s")
+        settings.enabled = False
+        self.assertIsNone(await reconcile_monitor(client, meta, settings, previous))
+        client.delete.assert_awaited_once_with(PodMonitor, "demo-monitor", namespace=meta.namespace)
+
+    async def test_prune_only_original_operator_labels(self) -> None:
+        meta, _ = cluster()
+        client = AsyncMock()
+        client.get.return_value = PodMonitor.from_dict(
+            {
+                "metadata": {
+                    "ownerReferences": [owner(meta.uid)],
+                    "resourceVersion": "7",
+                    "labels": {"release": "old", "team": "rss", "external": "keep"},
+                    "managedFields": [
+                        {
+                            "manager": "riffle-operator",
+                            "operation": "Update",
+                            "fieldsV1": {
+                                "f:metadata": {"f:labels": {".": {}, "f:release": {}, "f:team": {}}}
+                            },
+                        }
+                    ],
+                }
+            }
+        )
+        client.patch.return_value = PodMonitor(metadata=ObjectMeta(resourceVersion="8"))
+        settings = PodMonitorSpec(enabled=True, labels={"team": "rss"})
+        await reconcile_monitor(client, meta, settings, None)
+        self.assertEqual(
+            client.patch.await_args.args[2],
+            {"metadata": {"resourceVersion": "7", "labels": {"release": None}}},
+        )
+        self.assertEqual(client.apply.await_args.args[0].metadata.resourceVersion, "8")
+
+    async def test_foreign_monitor_is_never_adopted_or_deleted(self) -> None:
+        meta, _ = cluster()
+        client = AsyncMock()
+        client.get.return_value = PodMonitor.from_dict(
+            {"metadata": {"ownerReferences": [owner("other")]}}
+        )
+        failed = await reconcile_monitor(client, meta, PodMonitorSpec(enabled=True), None)
+        assert failed
+        self.assertEqual(failed["reason"], "ResourceConflict")
+        previous = status_for(meta, Observation("WorkersRegistered", "ok", monitor=failed), None)
+        await reconcile_monitor(client, meta, PodMonitorSpec(), previous)
+        client.apply.assert_not_awaited()
+        client.create.assert_not_awaited()
+        client.delete.assert_not_awaited()
+
+    async def test_monitor_api_failure_keeps_cluster_ready(self) -> None:
+        meta, spec = cluster()
+        spec.monitoring.pod_monitor.enabled = True
+        client = AsyncMock()
+        for code, reason in ((404, "CRDNotFound"), (403, "Forbidden"), (503, "ReconcileFailed")):
+            client.get.side_effect = client.create.side_effect = ApiError(
+                status=Status(code=code, message="failed")
+            )
+            with patch(
+                "controller.sync_cluster", return_value=Observation("WorkersRegistered", "ok")
+            ):
+                result = await reconcile_spec(client, meta, spec, logging.getLogger("test"))
+            status = status_for(meta, result, None)
+            self.assertEqual(status["phase"], "Ready")
+            ready, monitor = status["conditions"]
+            self.assertEqual(ready["status"], "True")
+            self.assertEqual(
+                (monitor["type"], monitor["status"], monitor["reason"]),
+                ("PodMonitorReady", "False", reason),
+            )
 
 
 class GuardTests(unittest.IsolatedAsyncioTestCase):

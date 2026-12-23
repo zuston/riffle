@@ -202,6 +202,16 @@ impl ClusterManager {
         self.live_nodes().map(|(node, _)| node).collect()
     }
 
+    /// Count live and assignable workers in one pass without copying their storage reports.
+    pub(crate) fn worker_counts(&self) -> (usize, usize) {
+        self.servers
+            .iter()
+            .filter(|entry| entry.is_alive(self.heartbeat_timeout))
+            .fold((0, 0), |(live, available), entry| {
+                (live + 1, available + usize::from(entry.node.is_available()))
+            })
+    }
+
     pub fn list_available(&self, required_tags: &[String]) -> Vec<ShuffleServerNode> {
         self.servers
             .iter()

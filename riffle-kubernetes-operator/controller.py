@@ -10,6 +10,7 @@ from typing import Literal
 
 import aiohttp
 import grpc
+import httpx2
 import kopf
 from google.protobuf.empty_pb2 import Empty
 from lightkube import ApiError, AsyncClient
@@ -21,17 +22,27 @@ from lightkube.resources.core_v1 import ConfigMap, Pod
 from lightkube.types import CascadeType, PatchType
 from pydantic import ValidationError
 
-from models import ClusterMetadata, ClusterSpec, ClusterStatus, HostPathDisk, WorkerVersions
+from models import (
+    ClusterCondition,
+    ClusterMetadata,
+    ClusterSpec,
+    ClusterStatus,
+    HostPathDisk,
+    PodMonitorSpec,
+    WorkerVersions,
+)
 from resources import (
     COORDINATOR_PORT,
     REVISION,
     SPEC_HASH,
     ManagedResource,
+    PodMonitor,
     config_name,
     coordinator_config,
     coordinator_endpoints,
     coordinator_pod_hosts,
     labels,
+    pod_monitor,
     pod_template,
     resources,
     runtime_hash,
@@ -53,6 +64,7 @@ from upgrade import (
 )
 
 GROUP, VERSION, PLURAL = "riffle.io", "v1alpha1", "riffleclusters"
+FIELD_MANAGER = "riffle-operator"
 Cluster = create_namespaced_resource(GROUP, VERSION, "RiffleCluster", PLURAL)
 
 
@@ -63,7 +75,7 @@ async def startup(settings: kopf.OperatorSettings, memo: kopf.Memo, **_: object)
     settings.scanning.disabled = True
     settings.posting.enabled = False
     settings.persistence.progress_storage = kopf.AnnotationsProgressStorage()
-    memo["client"] = AsyncClient(field_manager="riffle-operator")
+    memo["client"] = AsyncClient(field_manager=FIELD_MANAGER)
 
 
 @kopf.on.cleanup()
@@ -175,6 +187,26 @@ async def ensure(
                 strategy.rollingUpdate.partition = 1
     # Claim only our declared fields, on the exact version we checked above.
     meta.resourceVersion = current.metadata.resourceVersion
+    if isinstance(current, PodMonitor):
+        # Labels set by POST are owned by Update as well as Apply. Omitting
+        # them from an apply alone leaves the original Prometheus selector active.
+        removed = {
+            key[2:]: None
+            for entry in current.metadata.managedFields or []
+            if entry.manager == FIELD_MANAGER and entry.operation == "Update"
+            for key in (entry.fieldsV1 or {}).get("f:metadata", {}).get("f:labels", {})
+            if key.startswith("f:") and key[2:] not in (meta.labels or {})
+        }
+        if removed:
+            updated = await client.patch(
+                PodMonitor,
+                meta.name,
+                {"metadata": {"resourceVersion": meta.resourceVersion, "labels": removed}},
+                namespace=owner.namespace,
+                patch_type=PatchType.MERGE,
+            )
+            assert updated.metadata
+            meta.resourceVersion = updated.metadata.resourceVersion
     return await client.apply(desired, force=True)
 
 
@@ -247,13 +279,72 @@ class Observation:
     desired_workers: int | None = None
     upgrade: Progress | None = None
     worker: WorkerVersions | None = None
+    monitor: ClusterCondition | None = None
+
+
+def condition(
+    meta: ClusterMetadata,
+    previous: ClusterStatus | None,
+    kind: Literal["Ready", "PodMonitorReady"],
+    ready: bool,
+    reason: str,
+    message: str,
+) -> ClusterCondition:
+    value = "True" if ready else "False"
+    conditions = previous.get("conditions", []) if previous else []
+    old = next((c for c in conditions if c["type"] == kind), None)
+    return {
+        "type": kind,
+        "status": value,
+        "reason": reason,
+        "message": message,
+        "observedGeneration": meta.generation,
+        "lastTransitionTime": old["lastTransitionTime"]
+        if old and old["status"] == value
+        else datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+
+
+async def reconcile_monitor(
+    client: AsyncClient,
+    meta: ClusterMetadata,
+    settings: PodMonitorSpec,
+    previous: ClusterStatus | None,
+) -> ClusterCondition | None:
+    # Avoid touching the optional API on clusters that never enabled monitoring.
+    if not settings.enabled and not (
+        previous and any(c["type"] == "PodMonitorReady" for c in previous.get("conditions", []))
+    ):
+        return None
+    name = f"{meta.name}-monitor"
+    try:
+        async with asyncio.timeout(5):
+            if not settings.enabled:
+                current = await get_or_none(client, PodMonitor, name, meta.namespace)
+                if current and owned_by(current, meta.uid):
+                    await client.delete(PodMonitor, name, namespace=meta.namespace)
+                return None
+            await ensure(client, meta, pod_monitor(meta, settings))
+        return condition(
+            meta, previous, "PodMonitorReady", True, "Reconciled", f"PodMonitor/{name} synced"
+        )
+    except ApiError as exc:
+        reason = {404: "CRDNotFound", 403: "Forbidden"}.get(exc.status.code, "ReconcileFailed")
+        message = (
+            "Install the monitoring.coreos.com/v1 PodMonitor CRD to enable scraping"
+            if reason == "CRDNotFound"
+            else str(exc)
+        )
+    except Blocked as exc:
+        reason, message = "ResourceConflict", str(exc)
+    except (TimeoutError, httpx2.HTTPError) as exc:
+        reason, message = "ReconcileFailed", str(exc) or "PodMonitor request timed out"
+    return condition(meta, previous, "PodMonitorReady", False, reason, message)
 
 
 def status_for(
     meta: ClusterMetadata, result: Observation, previous: ClusterStatus | None
 ) -> ClusterStatus:
-    conditions = previous.get("conditions", []) if previous else []
-    old = next((c for c in conditions if c["type"] == "Ready"), None)
     if result.reason == "CoordinatorDegraded":
         phase = "Degraded"
     elif result.reason == "WorkersRegistered":
@@ -262,10 +353,6 @@ def status_for(
         phase = "Upgrading"
     else:
         phase = "Blocked" if result.reason == "Blocked" else "Pending"
-    value = "True" if phase in ("Ready", "Degraded") else "False"
-    transition = datetime.now(UTC).isoformat(timespec="seconds")
-    if old and old["status"] == value:
-        transition = old["lastTransitionTime"]
 
     def progress(current: int, desired: int | None) -> str:
         return f"{current}/{desired}" if desired else "-"
@@ -285,16 +372,18 @@ def status_for(
             "registered": progress(result.registered, result.desired_workers),
         },
         "conditions": [
-            {
-                "type": "Ready",
-                "status": value,
-                "reason": result.reason,
-                "message": result.message,
-                "observedGeneration": meta.generation,
-                "lastTransitionTime": transition,
-            }
+            condition(
+                meta,
+                previous,
+                "Ready",
+                phase in ("Ready", "Degraded"),
+                result.reason,
+                result.message,
+            )
         ],
     }
+    if result.monitor:
+        status["conditions"].append(result.monitor)
     if result.worker:
         status["worker"] = result.worker
     elif previous and previous.get("worker"):
@@ -764,7 +853,7 @@ async def reconcile_spec(
 
     try:
         last = previous.get("upgrade") if previous else None
-        return await sync_cluster(
+        result = await sync_cluster(
             client,
             meta,
             spec,
@@ -776,14 +865,17 @@ async def reconcile_spec(
             else False,
         )
     except tomllib.TOMLDecodeError as exc:
-        return Observation("Blocked", f"Invalid configuration TOML: {exc}")
+        result = Observation("Blocked", f"Invalid configuration TOML: {exc}")
     except Blocked as exc:
-        return Observation("Blocked", str(exc))
+        result = Observation("Blocked", str(exc))
     except ApiError as exc:
         if exc.status.code in (409, 429) or (exc.status.code or 0) >= 500:
             raise kopf.TemporaryError(str(exc), delay=3) from exc
         logger.error("Could not reconcile %s: %s", meta.name, exc)
-        return Observation("Blocked", str(exc))
+        result = Observation("Blocked", str(exc))
+
+    monitor = await reconcile_monitor(client, meta, spec.monitoring.pod_monitor, previous)
+    return replace(result, monitor=monitor)
 
 
 @kopf.on.create(GROUP, VERSION, PLURAL)

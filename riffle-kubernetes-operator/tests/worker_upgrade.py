@@ -8,6 +8,7 @@ import tomllib
 import zlib
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
+from urllib.parse import urlencode
 
 import grpc
 
@@ -87,6 +88,14 @@ def main() -> None:
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument(
+        "--prometheus-pod",
+        metavar="NAMESPACE/NAME",
+        help="Verify live scrapes via the Kubernetes Pod proxy to Prometheus on port 9090.",
+    )
+    parser.add_argument(
+        "--pod-monitor-labels", type=json.loads, default={}, help="PodMonitor labels as JSON."
+    )
+    parser.add_argument(
         "--restart-operator",
         action="store_true",
         help="Restart the namespace's riffle-operator during drain. Use in an isolated test cluster only.",
@@ -114,6 +123,11 @@ def main() -> None:
             finally:
                 proc.terminate()
 
+    monitoring = {}
+    if args.prometheus_pod:
+        monitoring = {
+            "podMonitor": {"enabled": True, "interval": "3s", "labels": args.pod_monitor_labels}
+        }
     name = kube(
         "create",
         "-f",
@@ -125,6 +139,7 @@ def main() -> None:
             "kind": "RiffleCluster",
             "metadata": {"generateName": "upgrade-"},
             "spec": {
+                "monitoring": monitoring,
                 "coordinator": {"image": args.image},
                 "worker": {
                     "replicas": 2,
@@ -214,10 +229,71 @@ def main() -> None:
         config = kube("exec", pod, "-c", "worker", "--", "cat", "/etc/riffle/worker.toml")
         assert tomllib.loads(config)["runtime_config"]["read_thread_num"] == expected
 
+    def check_scrapes(*revisions: int) -> None:
+        if not args.prometheus_pod:
+            return
+        namespace, pod = args.prometheus_pod.split("/")
+        proxy = f"/api/v1/namespaces/{namespace}/pods/{pod}:9090/proxy/api/v1/query"
+        query = (
+            '{__name__=~"up|total_received_data|total_read_data|riffle_coordinator_.*_workers",'
+            f'namespace="{args.namespace}",riffle_cluster="{name}",managed_by="riffle-operator"}}'
+        )
+        workers = {
+            f"{old}{f'-r{r}' if r > 1 else ''}-{i}": str(r) for r in revisions for i in range(2)
+        }
+        coordinators = {f"{name}-coordinator-{i}" for i in range(2)}
+        targets = {(p, "worker", r) for p, r in workers.items()} | {
+            (p, "coordinator", None) for p in coordinators
+        }
+        # Both apps append and read data on their original Pods, even during rollback.
+        written = {
+            f"{p}-0": sum(map(len, a.blocks)) for p, a in zip((old, new), apps, strict=False)
+        }
+        samples = {}
+
+        def scraped(status: dict) -> bool:
+            if not any(
+                c["type"] == "PodMonitorReady" and c["status"] == "True"
+                for c in status["conditions"]
+            ):
+                return False
+            result = json.loads(kube("get", "--raw", proxy + "?" + urlencode({"query": query})))
+            up = {}
+            samples.clear()
+            for sample in result["data"]["result"]:
+                labels = sample["metric"]
+                metric, target = labels["__name__"], labels["pod"]
+                value = float(sample["value"][1])
+                if metric == "up":
+                    up[target, labels["riffle_role"], labels.get("revision")] = value
+                samples.setdefault(target, {})[metric] = value
+            return (
+                up == dict.fromkeys(targets, 1)
+                and all(
+                    samples[p].get(metric, -1) >= written.get(p, 0)
+                    for p in workers
+                    for metric in ("total_received_data", "total_read_data")
+                )
+                and all(
+                    samples[p].get("riffle_coordinator_available_workers") == 2
+                    and samples[p].get("riffle_coordinator_registered_workers") == len(workers)
+                    for p in coordinators
+                )
+            )
+
+        try:
+            wait(scraped)
+        finally:
+            print(
+                f"Prometheus revisions {revisions}: {json.dumps(samples, sort_keys=True)}",
+                flush=True,
+            )
+
     old, new = f"{name}-worker", f"{name}-worker-r2"
     config = {"runtime_config": {"read_thread_num": 4}}
     with ExitStack() as stack:
         wait(lambda s: s["phase"] == "Ready")
+        check_scrapes(1)
         peers = [
             CoordinatorServerStub(stack.enter_context(forward(f"{name}-coordinator-{i}", 21000)))
             for i in range(2)
@@ -239,6 +315,7 @@ def main() -> None:
         first.write()
         second = Application(stack.enter_context(forward(f"{new}-0", 21100)), "during-upgrade")
         apps.append(second)
+        check_scrapes(1, 2)
         rollback(1)
         reverted = wait(lambda s: draining(s, "Rollback"))
         assert reverted["upgrade"]["toUid"] == status["upgrade"]["fromUid"]
@@ -246,6 +323,7 @@ def main() -> None:
         check_assignments(old)
         first.write()
         second.write()
+        check_scrapes(1, 2)
         print("Both applications appended data and verified all blocks during rollback", flush=True)
         second.unregister()
         apps.remove(second)
@@ -253,6 +331,7 @@ def main() -> None:
         assert result["worker"] == {"currentRevision": 1, "lastAllocatedRevision": 2}
         assert not kube("get", "sts", new, "--ignore-not-found")
         assert not kube("get", "configmap", f"{name}-worker-config-r2", "--ignore-not-found")
+        check_scrapes(1)
         first.write()
         first.unregister()
         apps.clear()
@@ -261,7 +340,10 @@ def main() -> None:
         assert result["worker"]["currentRevision"] == 3
         check_config(f"{old}-r3-0", 4)
         check_assignments(f"{old}-r3")
+        check_scrapes(3)
     print(kube("delete", cluster))
+    if args.prometheus_pod:
+        kube("wait", "--for=delete", f"podmonitor/{name}-monitor", "--timeout=30s")
 
 
 if __name__ == "__main__":

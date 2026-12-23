@@ -4,7 +4,7 @@ A `RiffleCluster` describes a remote shuffle service for Spark. Install the
 operator once in a namespace, create a `RiffleCluster` for each independent
 pool of Workers, then point Spark at that cluster's Coordinator addresses.
 
-[Design](#design) · [Installation](#install-the-operator) · [Deploy a cluster](#deploy-a-rifflecluster) · [Spark](#connect-spark) · [Status](#read-cluster-status) · [Operations](#operate-a-cluster)
+[Design](#design) · [Installation](#install-the-operator) · [Deploy a cluster](#deploy-a-rifflecluster) · [Spark](#connect-spark) · [Status](#read-cluster-status) · [Monitoring](#collect-prometheus-metrics) · [Operations](#operate-a-cluster)
 
 ## Design
 
@@ -120,7 +120,8 @@ and Deployment](deploy/operator.yaml) once per Riffle namespace. Review
 disable host directories. Restrict write access to `RiffleCluster` objects
 to trusted users because they can select the runtime image and allowed mounts.
 The Role grants the operator permission to list and delete StatefulSets,
-ConfigMaps and ControllerRevisions in this namespace. Use a dedicated
+ConfigMaps and ControllerRevisions in this namespace. It can also get,
+create, patch and delete PodMonitors. Use a dedicated
 namespace. Allow the operator to connect to
 Coordinator Pods on TCP `21000` and `20020` and Worker Pods on TCP `21100`
 and `19998`. Restrict the HTTP admin ports to trusted clients.
@@ -417,6 +418,58 @@ Use `status.readyReplicas`, `status.registeredReplicas` and
 serving Coordinators with **all** desired Workers registered. The fractions
 in `status.display` are for human readers.
 
+## Collect Prometheus metrics
+
+Monitoring is opt-in. Install Prometheus Operator and its
+`monitoring.coreos.com/v1` PodMonitor CRD, then update the Riffle CRD, Role
+and operator. The Prometheus resource must select the Riffle namespace
+through `podMonitorNamespaceSelector` and the monitor's labels through
+`podMonitorSelector`. Give Prometheus access to discover Pods in that namespace
+and reach their HTTP ports. These ports also serve admin requests.
+
+Merge this example into the RiffleCluster, adjusting `labels` to match your
+Prometheus installation. The default interval is `20s`.
+
+```yaml
+spec:
+  monitoring:
+    podMonitor:
+      enabled: true
+      interval: 20s
+      labels:
+        team: riffle
+```
+
+The operator maintains one `<cluster>-monitor` in the cluster's namespace.
+Enabling it covers all Worker revisions and all Coordinators.
+Changing these settings leaves the Worker revision and Coordinator template
+unchanged. Disabling monitoring or deleting the cluster removes the owned
+monitor. A missing CRD or insufficient permissions set `PodMonitorReady=False`
+independently of cluster readiness. The operator retries automatically.
+`PodMonitorReady=True` confirms resource reconciliation. Check `up` in
+Prometheus for actual scrape health.
+
+Both components expose `/metrics` on the named `http` port. Workers use
+`19998` and expose read and write counters without a Pushgateway. Coordinators
+use `20020` and report live and assignable Worker counts per peer. Upgrade
+older Coordinator images that lack `/metrics` before enabling monitoring.
+Older Workers may require `spec.worker.config.metrics: {}` for traffic counters.
+Adding that native setting starts a Worker upgrade.
+
+Prometheus discovers Pods by cluster and component across all live revisions.
+The Worker label `revision` comes from `riffle.io/revision`. During a drain
+or rollback, check each group separately with these PromQL queries.
+
+```promql
+up{namespace="riffle-system", riffle_cluster="demo"}
+sum by (revision) (rate(total_received_data{namespace="riffle-system", riffle_cluster="demo", riffle_role="worker"}[2m]))
+sum by (revision) (rate(total_read_data{namespace="riffle-system", riffle_cluster="demo", riffle_role="worker"}[2m]))
+riffle_coordinator_available_workers{namespace="riffle-system", riffle_cluster="demo"}
+```
+
+During cleanup, a terminating Pod may briefly have `up=0` before discovery
+removes it. Registered Worker counts can lag removal until heartbeats expire.
+
 ## Operate a cluster
 
 ### Inspect logs and configuration
@@ -628,6 +681,16 @@ on failure. Omit `--restart-operator` to leave the operator running throughout.
 ```sh
 .venv/bin/python -m tests.worker_upgrade --context "$CTX" --namespace "$NS" \
   --image "$RIFFLE_IMAGE" --restart-operator
+```
+
+To also verify PodMonitor discovery, add the following arguments to the
+Worker test. Use a Prometheus Pod reachable through the Kubernetes Pod
+proxy on port 9090 and labels selected by that instance. The test uses a
+3-second scrape interval. It checks both revisions' read and write counters,
+both Coordinators' gauges, and target removal after rollback and upgrade.
+
+```sh
+--prometheus-pod monitoring/prometheus-pm-0 --pod-monitor-labels '{"team":"riffle"}'
 ```
 
 Use two compatible image references to verify the Coordinator rollout order,
