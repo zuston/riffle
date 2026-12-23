@@ -172,6 +172,7 @@ class SpreadConstraint(SpecModel):
 
 
 class ComponentSpec(SpecModel):
+    image: str = Field(pattern=r"^\S+$")
     node_selector: dict[LabelKey, LabelValue] = Field(default_factory=dict, alias="nodeSelector")
     tolerations: list[TolerationSpec] = Field(default_factory=list, max_length=64)
     pod_anti_affinity: Literal["disabled", "preferred", "required"] = Field(
@@ -309,8 +310,7 @@ class WorkerSpec(ComponentSpec):
 
 
 class ClusterSpec(SpecModel):
-    image: str = Field(min_length=1)
-    coordinator: CoordinatorSpec = Field(default_factory=CoordinatorSpec)
+    coordinator: CoordinatorSpec
     worker: WorkerSpec
 
 

@@ -35,22 +35,23 @@ spec:
           properties:
             spec:
               type: object
-              required: [image, worker]
+              required: [coordinator, worker]
               properties:
-                image:
-                  type: string
-                  minLength: 1
-                  description: Container image containing both Riffle executables.
-                  x-kubernetes-validations:
-                    - rule: self == oldSelf
-                      message: Image upgrades require a maintenance window.
                 coordinator:
                   type: object
-                  default: {}
+                  required: [image]
                   x-kubernetes-validations:
                     - rule: "!has(self.podAntiAffinity) || self.podAntiAffinity == 'required' || (has(self.replicas) && self.replicas == 1)"
                       message: Two coordinators must run on distinct hosts with required podAntiAffinity.
                   properties:
+                    image: &image
+                      type: string
+                      minLength: 1
+                      pattern: '^\S+$'
+                      description: Image containing riffle-coordinator.
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Component images are immutable. Create a new cluster to change them.
                     replicas:
                       description: Default to two independent coordinators. Use one for single-node development.
                       type: integer
@@ -195,7 +196,7 @@ spec:
                         http_port: *protectedPort
                 worker:
                   type: object
-                  required: [replicas]
+                  required: [image, replicas]
                   x-kubernetes-validations:
                     - rule: "!(has(self.memoryCapacity) && has(self.memoryCapacityRatio))"
                       message: memoryCapacity and memoryCapacityRatio are mutually exclusive.
@@ -232,6 +233,9 @@ spec:
                     - rule: "has(self.disks) == has(oldSelf.disks) && (!has(self.disks) || self.disks == oldSelf.disks)"
                       message: Worker disks are immutable. Create a new cluster to change mounts.
                   properties:
+                    image:
+                      <<: *image
+                      description: Image for riffle-server and Worker init containers.
                     nodeSelector: *nodeSelector
                     tolerations: *tolerations
                     podAntiAffinity:

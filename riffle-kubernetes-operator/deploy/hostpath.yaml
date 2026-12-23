@@ -3,8 +3,10 @@ kind: RiffleCluster
 metadata:
   name: disk-demo
 spec:
-  image: riffle-dev:local
+  coordinator:
+    image: riffle-dev:local
   worker:
+    image: riffle-dev:local
     replicas: 2
     memoryCapacity: 8M
     storage: MEMORY_LOCALFILE

@@ -134,9 +134,8 @@ class RenderTests(unittest.TestCase):
         }
         spec = ClusterSpec.model_validate(
             {
-                "image": "test",
-                "worker": {"replicas": 1, "config": options},
-                "coordinator": {"config": options},
+                "worker": {"image": "test", "replicas": 1, "config": options},
+                "coordinator": {"image": "test", "config": options},
             }
         )
         manifest = next(resources(meta, spec))
@@ -154,7 +153,10 @@ class RenderTests(unittest.TestCase):
                 pod["containers"][0]["resources"], {"requests": {"cpu": "100m", "memory": memory}}
             )
         spec = ClusterSpec.model_validate(
-            {"image": "test", "worker": {"replicas": 1, "memoryCapacity": "8G"}}
+            {
+                "coordinator": {"image": "test"},
+                "worker": {"image": "test", "replicas": 1, "memoryCapacity": "8G"},
+            }
         )
         pod = pod_template("demo", spec, "worker").to_dict()["spec"]
         self.assertEqual(pod["containers"][0]["resources"]["requests"]["memory"], "8320Mi")
@@ -187,9 +189,12 @@ class RenderTests(unittest.TestCase):
     def test_partial_resources_apply_per_key(self) -> None:
         spec = ClusterSpec.model_validate(
             {
-                "image": "test",
-                "coordinator": {"resources": {"limits": {"cpu": 2}}},
-                "worker": {"replicas": 1, "resources": {"limits": {"memory": "1Gi"}}},
+                "coordinator": {"image": "test", "resources": {"limits": {"cpu": 2}}},
+                "worker": {
+                    "image": "test",
+                    "replicas": 1,
+                    "resources": {"limits": {"memory": "1Gi"}},
+                },
             }
         )
         coordinator = pod_template("demo", spec, "coordinator").to_dict()["spec"]
@@ -475,7 +480,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             ("coordinator", {"http_port": 20020}, "http_port"),
         ):
             client = AsyncMock()
-            raw = {"image": "test", "worker": {"replicas": 1}, "coordinator": {}}
+            raw = {"worker": {"image": "test", "replicas": 1}, "coordinator": {"image": "test"}}
             raw[component] = {**raw[component], "config": config}
             result = await reconcile_spec(client, meta, raw, logging.getLogger("test"))
             self.assertEqual(result.reason, "Blocked")
@@ -487,8 +492,9 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         meta, _ = cluster()
         client = AsyncMock()
         raw = {
-            "image": "test",
+            "coordinator": {"image": "test"},
             "worker": {
+                "image": "test",
                 "replicas": 1,
                 "memoryCapacity": "128M",
                 "resources": {"limits": {"memory": "128M"}},
@@ -502,7 +508,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_spec_is_blocked_before_any_child_writes(self) -> None:
         meta, _ = cluster()
         client = AsyncMock()
-        raw_spec = {"image": "test", "worker": {"replicas": "2"}}
+        raw_spec = {"coordinator": {"image": "test"}, "worker": {"image": "test", "replicas": "2"}}
         result = await reconcile_spec(client, meta, raw_spec, logging.getLogger("test"))
         client.create.assert_not_awaited()
         client.apply.assert_not_awaited()
