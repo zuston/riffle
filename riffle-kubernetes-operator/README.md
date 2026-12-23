@@ -135,15 +135,26 @@ riffle_kubectl get deployment riffle-operator
 ## Deploy a RiffleCluster
 
 Choose the demo or customize a manifest **before** creating the cluster.
-The operator supports increasing the Worker count. Image, Coordinator
-count, placement, resources, storage and native configuration are fixed
-at creation.
+The operator supports increasing the Worker count. Component images, Coordinator
+count, placement, resources, storage and native configuration are fixed at creation.
+
+Both image fields are required. They can point to different builds or to the
+same Riffle image containing both executables.
+
+| Field | What the image must provide |
+| --- | --- |
+| `spec.coordinator.image` | `riffle-coordinator` on the executable search path. |
+| `spec.worker.image` | `riffle-server` plus Bash, `timeout` and `sleep` for startup. With host paths the disk setup also needs `mkdir`. |
+
+Both components run as UID/GID `65532`. The Worker's init containers use
+the Worker image. Pin compatible versions for the two components.
 
 ### Start the demo
 
 [deploy/example.yaml](deploy/example.yaml) runs two Coordinators and two
 Workers with memory and local disk storage. On Minikube, `make up` already
-created it. To deploy it on an existing cluster, run
+created it. To use the published runtime image for both components on an
+existing cluster, run
 
 ```sh
 sed "s|riffle-dev:local|$RIFFLE_IMAGE|" deploy/example.yaml | riffle_kubectl apply -f -
@@ -152,8 +163,8 @@ sed "s|riffle-dev:local|$RIFFLE_IMAGE|" deploy/example.yaml | riffle_kubectl app
 ### Customize a cluster
 
 The following example requests two Workers with one 100 GiB disk each.
-Save it as `analytics.yaml`. Replace the image with the value of
-`RIFFLE_IMAGE` and select a StorageClass from `kubectl --context="$CTX" get storageclass`.
+Save it as `analytics.yaml`. Replace both example image references with images
+your nodes can pull and select a StorageClass from `kubectl --context="$CTX" get storageclass`.
 The resource values illustrate sizing and should be adjusted for the workload.
 
 ```yaml
@@ -162,8 +173,8 @@ kind: RiffleCluster
 metadata:
   name: analytics
 spec:
-  image: riffle-dev:local
   coordinator:
+    image: registry.example.com/riffle-coordinator:v1
     replicas: 2
     resources:
       requests: {cpu: 250m, memory: 256Mi}
@@ -171,6 +182,7 @@ spec:
     config:
       assignment_strategy: basic
   worker:
+    image: registry.example.com/riffle-server:v2
     replicas: 2
     podAntiAffinity: preferred
     resources:
@@ -427,9 +439,8 @@ to stop watching.
 
 ### Replace or remove a cluster
 
-`spec.image` contains both binaries. Separate Worker and Coordinator images,
-automatic rolling upgrades and graceful Worker draining are currently
-unsupported. The Worker StatefulSet uses `OnDelete`.
+Both image references are immutable. The Worker StatefulSet uses `OnDelete`.
+Automatic rolling upgrades and graceful Worker draining are currently unsupported.
 
 For a new image, immutable setting change or migration from a legacy Coordinator
 Deployment, create a second `RiffleCluster` with a different name. Verify its
