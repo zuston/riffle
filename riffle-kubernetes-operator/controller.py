@@ -22,11 +22,21 @@ from lightkube.resources.core_v1 import ConfigMap, Pod
 from lightkube.types import CascadeType, PatchType
 from pydantic import ValidationError
 
+from decommission import (
+    Blocked,
+    Fleet,
+    Peers,
+    activate_workers,
+    never_started,
+    ready_fleet,
+    worker_id,
+)
 from models import (
     ClusterCondition,
     ClusterMetadata,
     ClusterSpec,
     ClusterStatus,
+    DecommissionSettings,
     HostPathDisk,
     PodMonitorSpec,
     WorkerVersions,
@@ -48,20 +58,15 @@ from resources import (
     runtime_hash,
     worker_config,
 )
-from uniffle_pb2_grpc import CoordinatorServerStub
-from upgrade import (
-    Blocked,
-    Fleet,
-    Peers,
-    Progress,
-    Revision,
-    advance,
-    batch,
-    never_started,
-    plan_revision,
-    ready_fleet,
-    worker_id,
+from scale_down import (
+    ScaleDown,
+    ScaleFleet,
+    advance_scale_down,
+    plan_scale_down,
+    scale_fleet,
 )
+from uniffle_pb2_grpc import CoordinatorServerStub
+from upgrade import Progress, Revision, advance, plan_revision
 
 GROUP, VERSION, PLURAL = "riffle.io", "v1alpha1", "riffleclusters"
 FIELD_MANAGER = "riffle-operator"
@@ -263,6 +268,7 @@ type Reason = Literal[
     "Unschedulable",
     "Blocked",
     "Upgrading",
+    "ScalingDown",
 ]
 
 
@@ -278,6 +284,7 @@ class Observation:
     ready_coordinators: int = 0
     desired_workers: int | None = None
     upgrade: Progress | None = None
+    scale_down: ScaleDown | None = None
     worker: WorkerVersions | None = None
     monitor: ClusterCondition | None = None
 
@@ -349,6 +356,8 @@ def status_for(
         phase = "Degraded"
     elif result.reason == "WorkersRegistered":
         phase = "Ready"
+    elif result.reason == "ScalingDown":
+        phase = "ScalingDown"
     elif result.reason in ("Upgrading", "RollingCoordinator"):
         phase = "Upgrading"
     else:
@@ -394,6 +403,17 @@ def status_for(
         result.reason in ("Blocked", "RollingCoordinator") and previous and previous.get("upgrade")
     ):
         status["upgrade"] = {**previous["upgrade"], "stableSince": None, "fingerprint": None}
+    if result.scale_down:
+        status["scaleDown"] = result.scale_down.model_dump(by_alias=True, exclude_none=True)
+    elif (
+        result.reason in ("Blocked", "RollingCoordinator")
+        and previous
+        and previous.get("scaleDown")
+    ):
+        saved = previous["scaleDown"].copy()
+        for key in ("stableSince", "fingerprint", "lastSample"):
+            saved.pop(key, None)
+        status["scaleDown"] = saved
     return status
 
 
@@ -419,6 +439,112 @@ async def retire(
     await client.delete(
         StatefulSet, source.name, namespace=meta.namespace, cascade=CascadeType.FOREGROUND
     )
+
+
+async def shrink(
+    client: AsyncClient,
+    meta: ClusterMetadata,
+    target: Revision,
+    progress: ScaleDown,
+    checked: ScaleFleet,
+) -> None:
+    """Only shrink the exact StatefulSet and Pod identities verified for decommission."""
+    live = await client.get(StatefulSet, target.name, namespace=meta.namespace)
+    if (
+        not live.metadata
+        or not live.metadata.resourceVersion
+        or not owned_by(live, meta.uid)
+        or Revision.read(live) != target
+        or target.terminating
+        or progress.phase != "Cleaning"
+        or target.uid != progress.worker_uid
+        or target.replicas != progress.from_replicas
+        or progress.cancelling
+    ):
+        raise Blocked("Worker StatefulSet changed during scale-down cleanup")
+    pods = [
+        p
+        async for p in client.list(
+            Pod, namespace=meta.namespace, labels={**labels(meta.name, "worker")}
+        )
+        if owned_by(p, target.uid)
+    ]
+    if scale_fleet(target.name, pods, progress) != checked:
+        raise Blocked("Worker Pods changed during scale-down cleanup")
+    parent = await client.get(Cluster, meta.name, namespace=meta.namespace)
+    recorded = parent.get("status", {}).get("scaleDown", {})
+    if (
+        ClusterMetadata.model_validate(parent["metadata"]) != meta
+        or parent["metadata"].get("deletionTimestamp")
+        or parent["spec"]["worker"]["replicas"] != progress.to_replicas
+        or recorded.get("phase") != "Cleaning"
+        or recorded.get("workerUid") != target.uid
+        or recorded.get("fromReplicas") != target.replicas
+        or recorded.get("toReplicas") != progress.to_replicas
+        or not progress.fingerprint
+        or recorded.get("fingerprint") != progress.fingerprint
+    ):
+        raise Blocked("Scale-down intent changed during cleanup")
+    await client.patch(
+        StatefulSet,
+        target.name,
+        {
+            "metadata": {"resourceVersion": live.metadata.resourceVersion},
+            "spec": {"replicas": progress.to_replicas},
+        },
+        namespace=meta.namespace,
+        patch_type=PatchType.MERGE,
+    )
+
+
+async def sync_scale_down(
+    client: AsyncClient,
+    meta: ClusterMetadata,
+    target: Revision,
+    pods: list[Pod],
+    peers: Peers,
+    activated: Fleet | None,
+    settings: DecommissionSettings,
+    progress: ScaleDown,
+    observed: Observation,
+) -> Observation:
+    now = datetime.now(UTC)
+    if progress.expired(settings, now):
+        progress.reset_window()
+        progress.phase = "Paused"
+        message = (
+            f"Timeout after {settings.decommission_timeout}. "
+            "Extend the scale-down timeout or restore replicas."
+        )
+    else:
+        fleet = scale_fleet(target.name, pods, progress)
+        cleaning = progress.phase == "Cleaning"
+        rolling = observed.reason == "RollingCoordinator"
+        count = len(observed.endpoints)
+        message = await advance_scale_down(
+            peers,
+            coordinator_pod_hosts(meta.name, count),
+            fleet,
+            settings,
+            progress,
+            now,
+            quorum_ready=not rolling and observed.ready_coordinators == count,
+            activated=activated,
+        )
+        if rolling:
+            return observed
+        if message is None:
+            if progress.to_replicas > target.replicas:
+                return replace(
+                    observed,
+                    reason="WaitingForWorkers",
+                    message="Cancelled scale-down, ready to scale out",
+                )
+            return observed
+        # The preceding reconcile must have persisted the same cleanup intent.
+        if cleaning and progress.phase == "Cleaning":
+            await shrink(client, meta, target, progress, fleet)
+    return replace(observed, reason="ScalingDown", message=message, scale_down=progress)
 
 
 async def worker_revisions(client: AsyncClient, meta: ClusterMetadata) -> list[Revision]:
@@ -525,7 +651,7 @@ async def coordinator_rollout(
             )
             if any(owned_by(pod, rev.uid) and not rev.terminating for rev in sets)
         ]
-        # Both fleets may be live during a Worker drain. Check all Ready Workers
+        # Both fleets may be live during Worker decommission. Check all Ready Workers
         # without waiting for a replacement fleet that has not started yet.
         fleet = ready_fleet(pods)
         live = [p for p in pods if p.status and p.status.podIP in fleet]
@@ -594,6 +720,7 @@ async def sync_cluster(
     activated: Fleet | None = None,
     versions: WorkerVersions | None = None,
     was_rolling: bool = False,
+    previous_scale: ScaleDown | None = None,
 ) -> Observation:
     name, namespace = meta.name, meta.namespace
     desired = spec.worker.replicas
@@ -623,6 +750,11 @@ async def sync_cluster(
     }
     plan = plan_revision(sets, spec.worker, digest, history, versions, previous)
     revision, source = plan.number, plan.source
+    if previous_scale and (source or previous):
+        raise Blocked("Finish Worker scale-down before changing Worker runtime settings")
+    scale = plan_scale_down(plan.existing, desired, previous_scale)
+    if scale and previous:
+        raise Blocked("Cannot scale down during a Worker upgrade")
     if plan.reservation:
         # Commit before creating children. A retry reuses the same number.
         return Observation(
@@ -654,6 +786,16 @@ async def sync_cluster(
         legacy_coordinator=legacy_coordinator,
         legacy_target=bool(plan.existing and plan.existing.config_map == f"{name}-config"),
     ):
+        if (
+            scale
+            and isinstance(manifest, StatefulSet)
+            and manifest.metadata
+            and REVISION in (manifest.metadata.labels or {})
+        ):
+            # Only shrink() may lower the live count. Also defer any scale-out until
+            # cancelled Workers have rejoined the assignment pool.
+            assert plan.existing
+            manifest.spec.replicas = plan.existing.replicas
         obj = await ensure(client, meta, manifest)
         if not isinstance(obj, StatefulSet) or not obj.metadata:
             continue
@@ -664,7 +806,7 @@ async def sync_cluster(
         if rolling:
             # Pause Worker replacements and scale-out, but still activate any
             # restarted Workers. Otherwise the new Coordinator may never serve.
-            if source or not plan.existing or plan.existing.replicas != desired:
+            if source or not plan.existing or (not scale and plan.existing.replicas != desired):
                 return rolling
             target = plan.existing
             break
@@ -701,25 +843,46 @@ async def sync_cluster(
         pod
         async for pod in client.list(Pod, namespace=namespace, labels={**labels(name, "worker")})
     ]
+    owned = [p for p in pods if owned_by(p, target.uid)]
     observed = replace(
-        rolling or await observe_workers(pods, target.uid, desired, endpoints), worker=plan.versions
+        rolling or await observe_workers(owned, target.uid, target.replicas, endpoints),
+        worker=plan.versions,
+        desired_workers=desired,
     )
-    new = ready_fleet([p for p in pods if owned_by(p, target.uid)])
+    if scale and scale.phase == "Cleaning" and target.replicas == scale.to_replicas:
+        # The StatefulSet patch is committed. Do not reactivate terminating Pods.
+        if any(p.metadata and p.metadata.name in scale.workers_to_remove for p in owned):
+            return replace(
+                observed,
+                reason="ScalingDown",
+                message="Waiting for decommissioned Pods to disappear",
+                scale_down=scale,
+            )
+        scale = None
+    if scale and scale is not previous_scale:
+        # Save the target and the lowest ordinal before issuing any exclusion RPC.
+        return replace(
+            observed, reason="ScalingDown", message="Preparing Worker scale-down", scale_down=scale
+        )
+    new = ready_fleet(owned)
     progress = Progress.resume(source, target, previous) if source else None
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
         peers = Peers(session, spec.worker)
         try:
+            if scale:
+                return await sync_scale_down(
+                    client,
+                    meta,
+                    target,
+                    owned,
+                    peers,
+                    activated,
+                    spec.worker.scale_down,
+                    scale,
+                    observed,
+                )
             if not source or not progress:
-                # Only probe new or restarted containers during steady state.
-                pending = [
-                    ip
-                    for ip, identity in new.items()
-                    if not activated or activated.get(ip) != identity
-                ]
-                await batch(pending, peers.activate)
-                if activated is not None:
-                    activated.clear()
-                    activated.update(new)
+                await activate_workers(peers, new, activated)
                 return observed
             if activated is not None:
                 activated.clear()
@@ -770,6 +933,10 @@ async def sync_cluster(
             ValidationError,
         ) as exc:
             message = f"Worker lifecycle check failed: {exc}"
+            if scale:
+                scale.reset_window()
+                scale.phase = "Preparing"
+                return replace(observed, reason="ScalingDown", message=message, scale_down=scale)
             if not progress:
                 if rolling:
                     return replace(rolling, message=f"{rolling.message}. {message}")
@@ -853,6 +1020,7 @@ async def reconcile_spec(
 
     try:
         last = previous.get("upgrade") if previous else None
+        scale = previous.get("scaleDown") if previous else None
         result = await sync_cluster(
             client,
             meta,
@@ -863,6 +1031,7 @@ async def reconcile_spec(
             any(c["reason"] == "RollingCoordinator" for c in previous.get("conditions", []))
             if previous
             else False,
+            ScaleDown.model_validate(scale) if scale else None,
         )
     except tomllib.TOMLDecodeError as exc:
         result = Observation("Blocked", f"Invalid configuration TOML: {exc}")

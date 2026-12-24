@@ -5,3 +5,5 @@
 !riffle-kubernetes-operator/resources.py
 !riffle-kubernetes-operator/models.py
 !riffle-kubernetes-operator/upgrade.py
+!riffle-kubernetes-operator/decommission.py
+!riffle-kubernetes-operator/scale_down.py
