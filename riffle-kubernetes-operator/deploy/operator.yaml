@@ -1,0 +1,94 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: riffle-operator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: riffle-operator
+rules:
+  - apiGroups: [riffle.io]
+    resources: [riffleclusters]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [riffle.io]
+    resources: [riffleclusters/status]
+    verbs: [get, patch]
+  - apiGroups: [monitoring.coreos.com]
+    resources: [podmonitors]
+    verbs: [get, create, patch, delete]
+  - apiGroups: [apps]
+    # Detect Deployment-based clusters before changing their configuration.
+    resources: [deployments]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [apps]
+    resources: [controllerrevisions]
+    verbs: [get, list, create, delete]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, create, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: riffle-operator
+subjects:
+  - kind: ServiceAccount
+    name: riffle-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: riffle-operator
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: riffle-operator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: riffle-operator}
+  template:
+    metadata:
+      labels: {app: riffle-operator}
+    spec:
+      serviceAccountName: riffle-operator
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: operator
+          image: riffle-operator:local
+          imagePullPolicy: IfNotPresent
+          args: ["--namespace", "$(POD_NAMESPACE)", "--liveness", "http://0.0.0.0:8080/healthz"]
+          env:
+            # Only dedicated shuffle directories may be exposed to Worker Pods.
+            - {name: RIFFLE_HOST_PATHS, value: "/data1/riffle,/data2/riffle,/data3/riffle"}
+            # Kopf uses getpass.getuser() when creating its operator identity.
+            - {name: USER, value: riffle-operator}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {memory: 384Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            initialDelaySeconds: 20

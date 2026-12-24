@@ -1,0 +1,29 @@
+apiVersion: riffle.io/v1alpha1
+kind: RiffleCluster
+metadata:
+  name: scheduling-demo
+spec:
+  coordinator:
+    image: riffle-dev:local
+    nodeSelector:
+      kubernetes.io/os: linux
+  worker:
+    image: riffle-dev:local
+    replicas: 2
+    nodeSelector:
+      kubernetes.io/os: linux
+      # On GKE, select an approved ComputeClass and matching image architecture.
+      # cloud.google.com/compute-class: shuffle-pool
+      # kubernetes.io/arch: amd64
+    # Only add tolerations for taints on your intended node pool.
+    tolerations:
+      - key: example.com/dedicated
+        operator: Equal
+        value: shuffle
+        effect: NoSchedule
+    # Use preferred to allow colocated replicas when hosts are scarce.
+    podAntiAffinity: required
+    topologySpreadConstraints:
+      - topologyKey: topology.kubernetes.io/zone
+        maxSkew: 1
+        whenUnsatisfiable: ScheduleAnyway

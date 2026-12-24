@@ -1,0 +1,29 @@
+apiVersion: riffle.io/v1alpha1
+kind: RiffleCluster
+metadata:
+  name: resources-demo
+spec:
+  # Resource changes roll Coordinators and start blue-green upgrades for Workers.
+  # A limit without a request sets the request for the same resource to that limit.
+  coordinator:
+    image: riffle-dev:local
+    resources:
+      requests:
+        cpu: 250m
+        memory: 256Mi
+      limits:
+        cpu: 1
+        memory: 512Mi
+  worker:
+    image: riffle-dev:local
+    replicas: 1
+    # By default the shuffle pool uses 70% of limits.memory, falling back to
+    # requests.memory when there is no limit. Uncomment to override the ratio.
+    # memoryCapacityRatio: 0.6
+    resources:
+      requests:
+        cpu: 500m
+        memory: 768Mi
+      limits:
+        # No CPU limit. Allow the worker to use available CPU.
+        memory: 1Gi

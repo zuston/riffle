@@ -1,0 +1,24 @@
+apiVersion: riffle.io/v1alpha1
+kind: RiffleCluster
+metadata:
+  name: ci
+spec:
+  coordinator:
+    image: riffle-kind:ci
+    replicas: 2
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 256Mi}
+  worker:
+    image: riffle-kind:ci
+    replicas: 2
+    storage: MEMORY_LOCALFILE
+    memoryCapacityRatio: 0.7
+    resources:
+      requests: {cpu: 500m, memory: 1Gi}
+      limits: {memory: 1Gi}
+    config:
+      metrics: {}
+      hybrid_store:
+        memory_spill_high_watermark: 0.5
+        memory_spill_low_watermark: 0.2

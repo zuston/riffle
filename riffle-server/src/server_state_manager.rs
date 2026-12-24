@@ -3,12 +3,16 @@ use crate::app_manager::purge_event::PurgeReason;
 use crate::app_manager::AppManagerRef;
 use crate::config::Config;
 use crate::grpc::protobuf::uniffle::ServerStatus;
+use crate::metric::{
+    GAUGE_GRPC_REQUEST_QUEUE_SIZE, GAUGE_URPC_REQUEST_QUEUE_SIZE, TOTAL_READ_DATA,
+    TOTAL_RECEIVED_DATA,
+};
 use crate::util;
 use clap::ValueEnum;
 use log::{info, warn};
 use once_cell::sync::OnceCell;
 use parking_lot::RwLock;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
@@ -20,7 +24,7 @@ const INTERVAL: u64 = 60 * 10;
 pub static SERVER_STATE_MANAGER_REF: OnceCell<ServerStateManager> = OnceCell::new();
 
 #[allow(non_camel_case_types)]
-#[derive(Debug, Clone, PartialEq, Deserialize, EnumString, Display, ValueEnum)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, EnumString, Display, ValueEnum)]
 pub enum ServerState {
     ACTIVE,
     DECOMMISSIONING,
@@ -48,11 +52,22 @@ pub enum TransitionReason {
 #[derive(Clone)]
 pub struct ServerStateManager {
     state: Arc<RwLock<ServerState>>,
+    auto_shutdown: bool,
     state_time: Arc<AtomicU64>,
     app_manager_ref: AppManagerRef,
 
     kill_interval: Arc<AtomicU64>,
     kill_signal_send_enable: Arc<AtomicBool>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct DecommissionStatus {
+    state: ServerState,
+    active_applications: usize,
+    inflight_requests: i64,
+    received_bytes: u64,
+    read_bytes: u64,
+    safe_to_delete: bool,
 }
 
 impl ServerStateManager {
@@ -65,6 +80,7 @@ impl ServerStateManager {
         };
         ServerStateManager {
             state: Arc::new(RwLock::new(initial_status)),
+            auto_shutdown: config.decommission_auto_shutdown_enable.unwrap_or(true),
             state_time: Arc::new(AtomicU64::new(util::now_timestamp_as_sec())),
             app_manager_ref: app_manager.clone(),
             kill_interval: Arc::new(AtomicU64::new(INTERVAL)),
@@ -121,6 +137,9 @@ impl ServerStateManager {
 
     pub fn as_state(&self, state: ServerState, reason: TransitionReason) {
         let mut internal_state = self.state.write();
+        if *internal_state == ServerState::DECOMMISSIONED && state == ServerState::DECOMMISSIONING {
+            return;
+        }
         if *internal_state == state {
             warn!("Same with internal server status. Ignoring");
             return;
@@ -137,8 +156,45 @@ impl ServerStateManager {
         self.state.read().clone()
     }
 
+    fn idle(&self) -> bool {
+        self.app_manager_ref.get_app_count() == 0
+            && GAUGE_GRPC_REQUEST_QUEUE_SIZE.get() == 0
+            && GAUGE_URPC_REQUEST_QUEUE_SIZE.get() == 0
+            && matches!(self.app_manager_ref.store_memory_spill_event_num(), Ok(0))
+    }
+
+    pub(crate) fn decommission_status(&self) -> DecommissionStatus {
+        let state = self.state.read();
+        DecommissionStatus {
+            state: state.clone(),
+            active_applications: self.app_manager_ref.get_app_count(),
+            inflight_requests: GAUGE_GRPC_REQUEST_QUEUE_SIZE.get()
+                + GAUGE_URPC_REQUEST_QUEUE_SIZE.get(),
+            received_bytes: TOTAL_RECEIVED_DATA.get(),
+            read_bytes: TOTAL_READ_DATA.get(),
+            safe_to_delete: !self.auto_shutdown
+                && *state == ServerState::DECOMMISSIONED
+                && self.idle(),
+        }
+    }
+
     /// This method will be invoked periodically by heartbeat task
     pub fn get_server_status(&self) -> ServerStatus {
+        // In Kubernetes only the operator can retire a Pod. Exiting here would
+        // cause the kubelet to restart the old Worker and lose its state.
+        if !self.auto_shutdown {
+            let mut state = self.state.write();
+            if *state == ServerState::DECOMMISSIONING && self.idle() {
+                *state = ServerState::DECOMMISSIONED;
+                info!("Decommission completed, waiting for the operator to retire this Worker");
+            }
+            return match *state {
+                ServerState::DECOMMISSIONING => ServerStatus::Decommissioning,
+                ServerState::DECOMMISSIONED => ServerStatus::Decommissioned,
+                ServerState::UNHEALTHY => ServerStatus::Unhealthy,
+                _ => ServerStatus::Active,
+            };
+        }
         let internal_state = self.get_state();
 
         // Due to the bug of uniffle coordinator, the decommissioning status is not valid.
@@ -202,6 +258,74 @@ mod tests {
     fn test_macro() -> Result<()> {
         let status = ServerState::CANCEL_DECOMMISSION;
         assert_eq!("CANCEL_DECOMMISSION", status.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn operator_controls_decommission_until_cancelled() -> Result<()> {
+        use crate::app_manager::application_identifier::ApplicationId;
+        use crate::app_manager::purge_event::PurgeReason;
+        use crate::grpc::protobuf::uniffle::shuffle_server_server::ShuffleServer;
+        use crate::grpc::protobuf::uniffle::ShuffleRegisterRequest;
+        use crate::grpc::service::DefaultShuffleServer;
+        use tonic::Request;
+
+        let runtime = RuntimeManager::default();
+        let mut config = mock_config();
+        config.decommission_auto_shutdown_enable = Some(false);
+        let reconf = ReconfigurableConfManager::new(&config, None)?;
+        let storage = StorageService::init(&runtime, &config, &reconf)?;
+        let apps = AppManager::get_ref(runtime.clone(), config.clone(), &storage, &reconf);
+        let manager = ServerStateManager::new(&apps, &config);
+        let service = DefaultShuffleServer::from(apps.clone(), &manager);
+        let register = |id: &str| {
+            runtime
+                .wait(
+                    service.register_shuffle(Request::new(ShuffleRegisterRequest {
+                        app_id: id.into(),
+                        shuffle_id: 1,
+                        ..Default::default()
+                    })),
+                )
+                .unwrap()
+                .into_inner()
+                .status
+        };
+
+        let unregister = |id: &str| {
+            runtime.wait(apps.purge(&PurgeReason::APP_LEVEL_EXPLICIT_UNREGISTER(
+                ApplicationId::from(id),
+            )))
+        };
+
+        assert_eq!(register("existing"), 0);
+        manager.as_state(ServerState::DECOMMISSIONING, TransitionReason::ADMIN_GRPC);
+        assert_eq!(manager.get_server_status(), ServerStatus::Decommissioning);
+        assert_eq!(register("during-drain"), 0);
+        unregister("existing")?;
+        assert_eq!(manager.get_server_status(), ServerStatus::Decommissioning);
+        let status = manager.decommission_status();
+        assert_eq!(status.active_applications, 1);
+        assert!(!status.safe_to_delete);
+
+        unregister("during-drain")?;
+        assert_eq!(manager.get_server_status(), ServerStatus::Decommissioned);
+        manager.as_state(ServerState::DECOMMISSIONING, TransitionReason::ADMIN_GRPC);
+        assert_eq!(manager.get_state(), ServerState::DECOMMISSIONED);
+        assert!(manager.decommission_status().safe_to_delete);
+
+        assert_eq!(register("after-drain"), 0);
+        assert!(!manager.decommission_status().safe_to_delete);
+        unregister("after-drain")?;
+        assert!(manager.decommission_status().safe_to_delete);
+
+        manager.as_state(
+            ServerState::CANCEL_DECOMMISSION,
+            TransitionReason::ADMIN_GRPC,
+        );
+        assert_eq!(manager.get_server_status(), ServerStatus::Active);
+        assert!(!manager.decommission_status().safe_to_delete);
+        assert_eq!(register("new"), 0);
         Ok(())
     }
 

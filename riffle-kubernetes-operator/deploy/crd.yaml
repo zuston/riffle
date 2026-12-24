@@ -1,0 +1,511 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: riffleclusters.riffle.io
+spec:
+  group: riffle.io
+  scope: Namespaced
+  names:
+    kind: RiffleCluster
+    plural: riffleclusters
+    singular: rifflecluster
+    shortNames: [riffle]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+        scale:
+          specReplicasPath: .spec.worker.replicas
+          statusReplicasPath: .status.replicas
+      additionalPrinterColumns:
+        - {name: Phase, type: string, jsonPath: .status.phase}
+        - {name: Coordinators, type: string, jsonPath: .status.display.coordinators}
+        - {name: Workers, type: string, jsonPath: .status.display.workers}
+        - {name: Registered, type: string, jsonPath: .status.display.registered}
+        - {name: Revision, type: integer, jsonPath: .status.worker.currentRevision}
+        - {name: Target, type: integer, jsonPath: .status.worker.targetRevision}
+        - {name: Direction, type: string, jsonPath: .status.upgrade.direction}
+        - {name: Upgrade, type: string, jsonPath: .status.upgrade.phase}
+        - {name: Decommissioned, type: integer, jsonPath: .status.upgrade.decommissionedWorkers}
+        - {name: ScaleDown, type: string, jsonPath: .status.scaleDown.phase}
+        - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          x-kubernetes-validations:
+            - rule: "self.metadata.name.matches('^[a-z]([-a-z0-9]{0,46}[a-z0-9])?$')"
+              message: Use a DNS label starting with a letter and at most 48 characters.
+            - rule: >-
+                !has(oldSelf.status) || !has(oldSelf.status.upgrade) ||
+                (self.spec.worker.replicas == oldSelf.spec.worker.replicas &&
+                (self.spec.worker.image == oldSelf.spec.worker.image ||
+                self.spec.worker.image == oldSelf.status.upgrade.fromImage ||
+                (has(oldSelf.status.upgrade.toImage) && self.spec.worker.image == oldSelf.status.upgrade.toImage)) &&
+                (oldSelf.status.upgrade.phase != 'Cleaning' || self.spec.worker == oldSelf.spec.worker))
+              message: Keep the Worker count fixed and use one of the two active images. Wait for cleanup before changing Workers.
+            # A second edit can arrive after reducing replicas but before the operator
+            # records scaleDown. The last observed Pod count also covers that interval.
+            - rule: >-
+                (self.spec.worker.replicas == oldSelf.spec.worker.replicas &&
+                (!has(oldSelf.status) || (!has(oldSelf.status.scaleDown) &&
+                (has(oldSelf.status.upgrade) || !has(oldSelf.status.replicas) ||
+                oldSelf.status.replicas <= oldSelf.spec.worker.replicas)))) ||
+                (self.spec.worker.image == oldSelf.spec.worker.image &&
+                self.spec.worker.config == oldSelf.spec.worker.config &&
+                self.spec.worker.resources == oldSelf.spec.worker.resources &&
+                self.spec.worker.storage == oldSelf.spec.worker.storage &&
+                self.spec.worker.nodeSelector == oldSelf.spec.worker.nodeSelector &&
+                self.spec.worker.tolerations == oldSelf.spec.worker.tolerations &&
+                self.spec.worker.podAntiAffinity == oldSelf.spec.worker.podAntiAffinity &&
+                self.spec.worker.topologySpreadConstraints == oldSelf.spec.worker.topologySpreadConstraints &&
+                has(self.spec.worker.memoryCapacity) == has(oldSelf.spec.worker.memoryCapacity) &&
+                (!has(self.spec.worker.memoryCapacity) || self.spec.worker.memoryCapacity == oldSelf.spec.worker.memoryCapacity) &&
+                has(self.spec.worker.memoryCapacityRatio) == has(oldSelf.spec.worker.memoryCapacityRatio) &&
+                (!has(self.spec.worker.memoryCapacityRatio) || self.spec.worker.memoryCapacityRatio == oldSelf.spec.worker.memoryCapacityRatio) &&
+                has(self.spec.worker.disks) == has(oldSelf.spec.worker.disks) &&
+                (!has(self.spec.worker.disks) || self.spec.worker.disks == oldSelf.spec.worker.disks))
+              message: Change Worker runtime settings separately from scaling and wait for scale-down to finish.
+            - rule: >-
+                !has(oldSelf.status) || !has(oldSelf.status.scaleDown) ||
+                oldSelf.status.scaleDown.phase != 'Cleaning' ||
+                self.spec.worker.replicas == oldSelf.spec.worker.replicas
+              message: Wait for Worker scale-down cleanup before changing the replica count.
+          properties:
+            spec:
+              type: object
+              required: [coordinator, worker]
+              properties:
+                coordinator:
+                  type: object
+                  required: [image]
+                  x-kubernetes-validations:
+                    - rule: "!has(self.podAntiAffinity) || self.podAntiAffinity == 'required' || (has(self.replicas) && self.replicas == 1)"
+                      message: Two coordinators must run on distinct hosts with required podAntiAffinity.
+                  properties:
+                    image:
+                      type: string
+                      minLength: 1
+                      pattern: '^\S+$'
+                      description: Changing the riffle-coordinator image starts a rolling update.
+                    replicas:
+                      description: Default to two independent coordinators. Use one for single-node development.
+                      type: integer
+                      default: 2
+                      minimum: 1
+                      maximum: 2
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Coordinator replicas are immutable. Create a new cluster to change the quorum.
+                    nodeSelector: &nodeSelector
+                      description: Require every node label to match. Values must be strings.
+                      type: object
+                      default: {}
+                      additionalProperties: &labelValue
+                        type: string
+                        maxLength: 63
+                        pattern: '^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$'
+                      x-kubernetes-validations:
+                        - rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
+                          message: Use valid Kubernetes label keys.
+                    tolerations: &tolerations
+                      description: Taints this component may tolerate on selected nodes.
+                      type: array
+                      maxItems: 64
+                      default: []
+                      x-kubernetes-list-type: atomic
+                      items:
+                        type: object
+                        properties:
+                          key:
+                            type: string
+                            maxLength: 317
+                            x-kubernetes-validations:
+                              - rule: "self == '' || !format.qualifiedName().validate(self).hasValue()"
+                                message: Use a valid taint key.
+                          operator: {type: string, enum: [Equal, Exists], default: Equal}
+                          value: *labelValue
+                          effect: {type: string, enum: [NoSchedule, PreferNoSchedule, NoExecute, ""]}
+                          tolerationSeconds: {type: integer, format: int64, minimum: 0}
+                        x-kubernetes-validations:
+                          - rule: "self.operator == 'Exists' || (has(self.key) && self.key != '')"
+                            message: An empty key requires operator Exists.
+                          - rule: "self.operator != 'Exists' || !has(self.value) || self.value == ''"
+                            message: Operator Exists requires an empty value.
+                          - rule: "!has(self.tolerationSeconds) || (has(self.effect) && self.effect == 'NoExecute')"
+                            message: tolerationSeconds requires effect NoExecute.
+                    podAntiAffinity: &podAntiAffinity
+                      description: Spread this cluster's same-component Pods across distinct hosts. Required leaves excess replicas pending.
+                      type: string
+                      enum: [disabled, preferred, required]
+                      default: required
+                    topologySpreadConstraints: &topologySpreadConstraints
+                      description: Spread matching Pods of this component and cluster across eligible topology domains.
+                      type: array
+                      maxItems: 64
+                      default: []
+                      x-kubernetes-list-type: map
+                      x-kubernetes-list-map-keys: [topologyKey, whenUnsatisfiable]
+                      items:
+                        type: object
+                        required: [topologyKey]
+                        properties:
+                          topologyKey:
+                            type: string
+                            maxLength: 317
+                            x-kubernetes-validations:
+                              - rule: "!format.qualifiedName().validate(self).hasValue()"
+                                message: Use a valid node label key.
+                          maxSkew: {type: integer, format: int32, minimum: 1, default: 1}
+                          whenUnsatisfiable: {type: string, enum: [DoNotSchedule, ScheduleAnyway], default: ScheduleAnyway}
+                          minDomains: {type: integer, format: int32, minimum: 1}
+                        x-kubernetes-validations:
+                          - rule: "!has(self.minDomains) || self.whenUnsatisfiable == 'DoNotSchedule'"
+                            message: minDomains requires DoNotSchedule.
+                    resources: &computeResources
+                      description: Per-container CPU and memory. A limit alone also sets the request for that resource.
+                      type: object
+                      default: {requests: {}, limits: {}}
+                      x-kubernetes-validations:
+                        - rule: >-
+                            !has(self.requests.cpu) || !has(self.limits.cpu) ||
+                            !isQuantity(string(self.requests.cpu)) || !isQuantity(string(self.limits.cpu)) ||
+                            !quantity(string(self.requests.cpu)).isGreaterThan(quantity(string(self.limits.cpu)))
+                          fieldPath: .requests.cpu
+                          message: requests.cpu must not exceed limits.cpu.
+                        - rule: >-
+                            !has(self.requests.memory) || !has(self.limits.memory) ||
+                            !isQuantity(string(self.requests.memory)) || !isQuantity(string(self.limits.memory)) ||
+                            !quantity(string(self.requests.memory)).isGreaterThan(quantity(string(self.limits.memory)))
+                          fieldPath: .requests.memory
+                          message: requests.memory must not exceed limits.memory.
+                      properties:
+                        requests: &computeQuantities
+                          type: object
+                          default: {}
+                          properties:
+                            cpu:
+                              description: CPU cores or millicores, e.g. "2", "0.5" or 500m.
+                              x-kubernetes-int-or-string: true
+                              maxLength: 64
+                              x-kubernetes-validations:
+                                - rule: isQuantity(string(self)) && !quantity(string(self)).isLessThan(quantity('1m'))
+                                  message: Use a CPU quantity of at least 1m.
+                            memory:
+                              description: Memory in bytes or Kubernetes units, e.g. 512Mi or 4Gi.
+                              x-kubernetes-int-or-string: true
+                              maxLength: 64
+                              x-kubernetes-validations:
+                                - rule: isQuantity(string(self)) && !quantity(string(self)).isLessThan(quantity('1'))
+                                  message: Use a memory quantity of at least one byte.
+                        limits: *computeQuantities
+                    config:
+                      description: Native Coordinator TOML settings. Changes start a rolling update. Omit secrets.
+                      type: object
+                      default: {}
+                      x-kubernetes-preserve-unknown-fields: true
+                      # CEL skips explicit null. For each reserved key also reject the
+                      # case where it is present but has no non-null value.
+                      not:
+                        anyOf:
+                          - {required: [grpc_port], properties: {grpc_port: {not: {}}}}
+                          - {required: [http_port], properties: {http_port: {not: {}}}}
+                      properties:
+                        # Reject even explicit defaults. Only operator-owned keys are reserved.
+                        grpc_port: &protectedPort
+                          type: integer
+                          nullable: true
+                          x-kubernetes-validations: &protected
+                            - rule: "false"
+                              message: This field is protected by the operator.
+                        http_port: *protectedPort
+                monitoring:
+                  type: object
+                  properties:
+                    podMonitor:
+                      description: Manage one namespaced PodMonitor for all live Worker revisions.
+                      type: object
+                      properties:
+                        enabled: {type: boolean, default: false}
+                        interval:
+                          type: string
+                          default: 20s
+                          pattern: '^[1-9][0-9]{0,3}(ms|s|m|h|d)$'
+                        labels:
+                          description: Metadata labels for matching the Prometheus podMonitorSelector.
+                          type: object
+                          additionalProperties: *labelValue
+                          x-kubernetes-validations:
+                            - rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
+                              message: Use valid Kubernetes label keys.
+                worker:
+                  type: object
+                  required: [image, replicas]
+                  x-kubernetes-validations:
+                    - rule: "!(has(self.memoryCapacity) && has(self.memoryCapacityRatio))"
+                      message: memoryCapacity and memoryCapacityRatio are mutually exclusive.
+                    - rule: >-
+                        has(self.memoryCapacity) ||
+                        !has(self.resources.requests.memory) || !has(self.resources.limits.memory) ||
+                        !isQuantity(string(self.resources.requests.memory)) ||
+                        !isQuantity(string(self.resources.limits.memory)) ||
+                        quantity(string(self.resources.requests.memory)).asApproximateFloat() >
+                        quantity(string(self.resources.limits.memory)).asApproximateFloat() *
+                        (has(self.memoryCapacityRatio) ? self.memoryCapacityRatio : 0.7)
+                      fieldPath: .resources.requests.memory
+                      message: Worker memory request must exceed the pool calculated from limits.memory and memoryCapacityRatio.
+                    - rule: >-
+                        !has(self.memoryCapacity) ||
+                        !has(self.resources.requests.memory) || !isQuantity(string(self.resources.requests.memory)) ||
+                        quantity(string(self.resources.requests.memory)).isGreaterThan(quantity(self.memoryCapacity))
+                      fieldPath: .resources.requests.memory
+                      message: Worker resources.requests.memory must exceed memoryCapacity.
+                    - rule: >-
+                        !has(self.memoryCapacity) ||
+                        !has(self.resources.limits.memory) || !isQuantity(string(self.resources.limits.memory)) ||
+                        quantity(string(self.resources.limits.memory)).isGreaterThan(quantity(self.memoryCapacity))
+                      fieldPath: .resources.limits.memory
+                      message: Worker resources.limits.memory must exceed memoryCapacity.
+                    - rule: "!has(self.config.localfile_store) || self.storage == 'MEMORY_LOCALFILE'"
+                      message: Worker config.localfile_store requires MEMORY_LOCALFILE storage.
+                    - rule: "!has(self.disks) || self.storage == 'MEMORY_LOCALFILE'"
+                      message: Worker disks require MEMORY_LOCALFILE storage.
+                  properties:
+                    image:
+                      type: string
+                      minLength: 1
+                      pattern: '^\S+$'
+                      description: Changing the image starts a blue-green upgrade of all Workers.
+                    revisionHistoryLimit: {type: integer, minimum: 1, maximum: 100}
+                    upgrade:
+                      type: object
+                      default: {}
+                      properties:
+                        strategy: {type: string, enum: [BlueGreen], default: BlueGreen}
+                        startupTimeout: &duration
+                          type: string
+                          pattern: '^[1-9][0-9]{0,7}(ms|s|min|h|d)$'
+                          default: 30min
+                        decommissionTimeout: {<<: *duration, default: 1d}
+                        decommissionStablePeriod: {<<: *duration, default: 1min}
+                        rollbackWindow:
+                          type: string
+                          pattern: '^(0s|[1-9][0-9]{0,7}(ms|s|min|h|d))$'
+                    scaleDown:
+                      description: Graceful Worker scale-down policy. A timeout pauses removal.
+                      type: object
+                      default: {}
+                      properties:
+                        decommissionTimeout: {<<: *duration, default: 1d}
+                        decommissionStablePeriod: {<<: *duration, default: 1min}
+                    nodeSelector: *nodeSelector
+                    tolerations: *tolerations
+                    podAntiAffinity:
+                      <<: *podAntiAffinity
+                      default: disabled
+                    topologySpreadConstraints: *topologySpreadConstraints
+                    resources: *computeResources
+                    config:
+                      description: Native Worker TOML settings. Changes start a blue-green upgrade. Omit secrets.
+                      type: object
+                      default: {}
+                      x-kubernetes-preserve-unknown-fields: true
+                      not:
+                        anyOf:
+                          - {required: [grpc_port], properties: {grpc_port: {not: {}}}}
+                          - {required: [http_port], properties: {http_port: {not: {}}}}
+                          - {required: [urpc_port], properties: {urpc_port: {not: {}}}}
+                          - {required: [coordinator_quorum], properties: {coordinator_quorum: {not: {}}}}
+                          - {required: [store_type], properties: {store_type: {not: {}}}}
+                          - {required: [config_path], properties: {config_path: {not: {}}}}
+                          - {required: [fallback_random_ports_enable], properties: {fallback_random_ports_enable: {not: {}}}}
+                          - {required: [initial_unhealthy_status_enable], properties: {initial_unhealthy_status_enable: {not: {}}}}
+                          - {required: [decommission_auto_shutdown_enable], properties: {decommission_auto_shutdown_enable: {not: {}}}}
+                          - {required: [conf_reload_enable], properties: {conf_reload_enable: {not: {}}}}
+                          - {required: [memory_store.capacity], properties: {memory_store.capacity: {not: {}}}}
+                          - {required: [localfile_store.data_paths], properties: {localfile_store.data_paths: {not: {}}}}
+                          - {required: [localfile_store.launch_purge_enable], properties: {localfile_store.launch_purge_enable: {not: {}}}}
+                      properties:
+                        grpc_port: *protectedPort
+                        urpc_port: *protectedPort
+                        http_port: *protectedPort
+                        coordinator_quorum: &protectedList
+                          type: array
+                          items: {type: string}
+                          nullable: true
+                          x-kubernetes-validations: *protected
+                        store_type: &protectedString
+                          type: string
+                          nullable: true
+                          x-kubernetes-validations: *protected
+                        config_path: *protectedString
+                        fallback_random_ports_enable: &protectedFlag
+                          type: boolean
+                          nullable: true
+                          x-kubernetes-validations: *protected
+                        conf_reload_enable: *protectedFlag
+                        initial_unhealthy_status_enable: *protectedFlag
+                        decommission_auto_shutdown_enable: *protectedFlag
+                        memory_store:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                          not:
+                            anyOf:
+                              - {required: [capacity], properties: {capacity: {not: {}}}}
+                          properties:
+                            capacity: *protectedString
+                        localfile_store:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                          not:
+                            anyOf:
+                              - {required: [data_paths], properties: {data_paths: {not: {}}}}
+                              - {required: [launch_purge_enable], properties: {launch_purge_enable: {not: {}}}}
+                          properties:
+                            data_paths: *protectedList
+                            launch_purge_enable: *protectedFlag
+                        # Reject dotted spellings too. Use nested YAML for TOML tables.
+                        memory_store.capacity: *protectedString
+                        localfile_store.data_paths: *protectedList
+                        localfile_store.launch_purge_enable: *protectedFlag
+                        runtime_config: &table
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        urpc_config: *table
+                        metrics: *table
+                    replicas:
+                      type: integer
+                      minimum: 1
+                      maximum: 1000
+                      description: Desired Worker count. Lowering it decommissions Workers with the highest ordinals first.
+                    memoryCapacityRatio:
+                      description: Fraction of the per-worker memory limit used for shuffle storage. Defaults to 0.7. Without a limit, uses the request (default 256Mi).
+                      type: number
+                      minimum: 0
+                      exclusiveMinimum: true
+                      maximum: 1
+                      exclusiveMaximum: true
+                    memoryCapacity:
+                      description: Fixed Riffle storage capacity instead of ratio sizing. Omit to enable memoryCapacityRatio.
+                      type: string
+                      pattern: '^[1-9][0-9]{0,4}[MG]$'
+                    storage:
+                      type: string
+                      enum: [MEMORY, MEMORY_LOCALFILE]
+                      default: MEMORY_LOCALFILE
+                    disks:
+                      description: Ordered Worker volumes. Omit for emptyDir. Each ephemeral entry requests a new PVC per Pod.
+                      type: array
+                      minItems: 1
+                      maxItems: 32
+                      x-kubernetes-list-type: atomic
+                      x-kubernetes-validations:
+                        - rule: "self.all(d, !has(d.path) || self.exists_one(other, has(other.path) && other.path == d.path))"
+                          message: Worker hostPath directories must be unique.
+                      items:
+                        type: object
+                        required: [type]
+                        x-kubernetes-validations:
+                          - rule: "self.type != 'hostPath' || (has(self.path) && !has(self.storageClassName) && !has(self.size))"
+                            message: hostPath requires path and forbids storageClassName and size.
+                          - rule: "self.type != 'ephemeral' || (!has(self.path) && has(self.storageClassName) && has(self.size))"
+                            message: ephemeral requires storageClassName and size and forbids path.
+                        properties:
+                          type:
+                            type: string
+                            enum: [hostPath, ephemeral]
+                          path:
+                            type: string
+                            maxLength: 256
+                            pattern: '^(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$'
+                          storageClassName:
+                            type: string
+                            maxLength: 253
+                            pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                          size:
+                            type: string
+                            maxLength: 64
+                            description: Positive Kubernetes storage quantity per Worker Pod, e.g. 10Gi or 1Ti.
+                            x-kubernetes-validations:
+                              - rule: "isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))"
+                                message: Volume size must be a positive Kubernetes quantity.
+            status:
+              type: object
+              properties:
+                observedGeneration: {type: integer, format: int64}
+                phase: {type: string}
+                worker:
+                  type: object
+                  properties:
+                    currentRevision: {type: integer, format: int64}
+                    lastAllocatedRevision: {type: integer, format: int64}
+                    targetRevision: {type: integer, format: int64}
+                    targetHash: {type: string}
+                scaleDown:
+                  type: object
+                  required: [phase, fromReplicas, toReplicas, workerUid, lowestOrdinal, workersToRemove, startedAt]
+                  properties:
+                    phase: {type: string}
+                    workerUid: {type: string}
+                    fromReplicas: {type: integer}
+                    toReplicas: {type: integer}
+                    lowestOrdinal: {type: integer}
+                    workersToRemove:
+                      description: Highest-ordinal Worker Pods selected for removal after decommission.
+                      type: array
+                      items: {type: string}
+                    startedAt: {type: string}
+                    decommissionStartedAt: {type: string}
+                    stableSince: {type: string}
+                    lastSample: {type: string}
+                    fingerprint: {type: string}
+                    decommissionedWorkers: {type: integer}
+                    remainingAppRegistrations: {type: integer}
+                upgrade:
+                  type: object
+                  required: [fromImage, phase]
+                  x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    direction: {type: string}
+                    fromRevision: {type: integer, format: int64}
+                    toRevision: {type: integer, format: int64}
+                    fromHash: {type: string}
+                    toHash: {type: string}
+                    fromImage: {type: string}
+                    toImage: {type: string}
+                    phase: {type: string}
+                    decommissionedWorkers: {type: integer}
+                coordinatorEndpoint: {type: string}
+                coordinatorEndpoints:
+                  description: Stable, namespace-qualified gRPC addresses in ordinal order. Configure clients with all entries.
+                  type: array
+                  items: {type: string}
+                availableCoordinators:
+                  description: Coordinators reporting an available service and all desired Workers registered.
+                  type: integer
+                replicas: {type: integer}
+                readyReplicas: {type: integer}
+                registeredReplicas: {type: integer}
+                display:
+                  type: object
+                  description: Human-readable progress for kubectl get. Numeric status fields remain available for automation.
+                  properties:
+                    coordinators: {type: string, description: Ready coordinator listeners / desired coordinators.}
+                    workers: {type: string, description: Ready Worker Pods / desired Workers.}
+                    registered: {type: string, description: Most current Workers registered on any one coordinator / desired Workers.}
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type: {type: string}
+                      status: {type: string}
+                      reason: {type: string}
+                      message: {type: string}
+                      lastTransitionTime: {type: string, format: date-time}
+                      observedGeneration: {type: integer, format: int64}

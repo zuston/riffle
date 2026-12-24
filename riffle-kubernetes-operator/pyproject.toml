@@ -1,0 +1,23 @@
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+extend-exclude = [".local", "uniffle_pb2.py", "uniffle_pb2_grpc.py", "uniffle_pb2*.pyi"]
+force-exclude = true
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "ANN", "RUF100"]
+
+[tool.ty.environment]
+python-version = "3.13"
+
+[tool.ty.src]
+exclude = [".local", ".venv", "uniffle_pb2.py", "uniffle_pb2_grpc.py", "uniffle_pb2*.pyi"]
+
+[tool.ty.rules]
+blanket-ignore-comment = "error"
+possibly-missing-attribute = "error"
+possibly-unresolved-reference = "error"
+unused-ignore-comment = "error"
+
+[tool.ty.terminal]
+error-on-warning = true

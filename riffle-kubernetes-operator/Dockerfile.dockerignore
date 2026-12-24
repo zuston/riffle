@@ -1,0 +1,9 @@
+**
+!riffle-proto/proto/uniffle.proto
+!riffle-kubernetes-operator/requirements.txt
+!riffle-kubernetes-operator/controller.py
+!riffle-kubernetes-operator/resources.py
+!riffle-kubernetes-operator/models.py
+!riffle-kubernetes-operator/upgrade.py
+!riffle-kubernetes-operator/decommission.py
+!riffle-kubernetes-operator/scale_down.py

@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!riffle-server/**
+!riffle-coordinator/**
+!riffle-client/**
+!riffle-ctl/**
+!riffle-proto/**

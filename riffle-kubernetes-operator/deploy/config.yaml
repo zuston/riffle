@@ -1,0 +1,29 @@
+apiVersion: riffle.io/v1alpha1
+kind: RiffleCluster
+metadata:
+  name: config-demo
+spec:
+  # Coordinator changes roll one Pod at a time. Workers use blue-green upgrades.
+  # Use nested YAML and native snake_case keys. Do not put secrets here.
+  coordinator:
+    image: riffle-dev:local
+    config:
+      assignment_strategy: basic
+      max_assignment_servers: 1
+  worker:
+    image: riffle-dev:local
+    replicas: 2
+    storage: MEMORY_LOCALFILE
+    memoryCapacity: 128M
+    config:
+      tags: ["native-config"]
+      runtime_config:
+        read_thread_num: 4
+      memory_store:
+        buffer_ticket_timeout_sec: 90
+      localfile_store:
+        write_concurrency_per_disk: 6
+        direct_io_append_enable: false
+      hybrid_store:
+        memory_spill_high_watermark: 0.77
+        memory_spill_low_watermark: 0.31

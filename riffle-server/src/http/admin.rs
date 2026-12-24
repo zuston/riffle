@@ -1,10 +1,10 @@
 use crate::http::Handler;
 use crate::server_state_manager::{ServerState, TransitionReason, SERVER_STATE_MANAGER_REF};
 use crate::service_tags_manager::SERVICE_TAGS_MANAGER_REF;
-use anyhow::{anyhow, Result};
-use clap::builder::Str;
+use anyhow::anyhow;
 use poem::http::StatusCode;
-use poem::{handler, Request, RouteMethod};
+use poem::web::Json;
+use poem::{handler, IntoResponse, Request, Response, RouteMethod};
 use serde::Deserialize;
 use std::str::FromStr;
 use strum_macros::{Display, EnumString};
@@ -20,8 +20,8 @@ impl Handler for AdminHandler {
     /// request with the following urls
     /// 1. /admin?kill
     /// 2. /admin?kill=force
-    /// 3. /admin?get_state
-    /// 4. /admin?update_state=DECOMMISSION
+    /// 3. /admin?get_state (plain text) or /admin?get_state=detail (JSON)
+    /// 4. /admin?update_state=DECOMMISSIONING
     /// 5. /admin?update_tags=a1,a2
     /// 6. /admin?add_tag=a1
     /// 7. /admin?delete_tag=a1
@@ -42,13 +42,11 @@ enum Operation {
 }
 
 #[handler]
-async fn admin_handler(req: &Request) -> poem::Result<String> {
+async fn admin_handler(req: &Request) -> poem::Result<Response> {
     let query = req.uri().query().unwrap_or("");
-    let server_state_manager_ref = SERVER_STATE_MANAGER_REF.get();
-    if server_state_manager_ref.is_none() {
-        return Ok("Uninitialized server_state_manager. Ignore!".to_string());
-    }
-    let server_state_manager_ref = server_state_manager_ref.unwrap();
+    let Some(manager) = SERVER_STATE_MANAGER_REF.get() else {
+        return Ok("Uninitialized server_state_manager. Ignore!".into_response());
+    };
 
     let mut found_operation = false;
     for pair in query.split('&') {
@@ -64,18 +62,20 @@ async fn admin_handler(req: &Request) -> poem::Result<String> {
         match operation {
             Operation::KILL => {
                 let force = value_opt.is_some() && value_opt.unwrap() == "force";
-                server_state_manager_ref.shutdown(force).await?;
+                manager.shutdown(force).await?;
                 found_operation = true;
             }
+            Operation::GET_STATE if value_opt == Some("detail") => {
+                return Ok(Json(manager.decommission_status()).into_response());
+            }
             Operation::GET_STATE => {
-                found_operation = true;
-                return Ok(server_state_manager_ref.get_state().to_string());
+                return Ok(manager.get_state().to_string().into_response());
             }
             Operation::UPDATE_STATE => {
                 if let Some(raw_state) = value_opt {
                     if let Some(state) = ServerState::from_str(&raw_state.to_ascii_uppercase()).ok()
                     {
-                        server_state_manager_ref.as_state(state, TransitionReason::ADMIN_HTTP_API);
+                        manager.as_state(state, TransitionReason::ADMIN_HTTP_API);
                         found_operation = true;
                     } else {
                         return Err(poem::Error::from_status(StatusCode::BAD_REQUEST));
@@ -87,7 +87,7 @@ async fn admin_handler(req: &Request) -> poem::Result<String> {
             Operation::UPDATE_TAGS | Operation::ADD_TAG | Operation::DELETE_TAG => {
                 let service_tags_manager_ref = SERVICE_TAGS_MANAGER_REF.get();
                 if service_tags_manager_ref.is_none() {
-                    return Ok("Uninitialized service_tags_manager. Ignore!".to_string());
+                    return Ok("Uninitialized service_tags_manager. Ignore!".into_response());
                 }
                 let service_tags_manager_ref = service_tags_manager_ref.unwrap();
 
@@ -136,10 +136,10 @@ async fn admin_handler(req: &Request) -> poem::Result<String> {
     }
 
     if !found_operation {
-        return Ok("Invalid admin operation".to_string());
+        return Ok("Invalid admin operation".into_response());
     }
 
-    Ok("OK".to_string())
+    Ok("OK".into_response())
 }
 
 #[cfg(test)]
@@ -182,10 +182,27 @@ mod tests {
         // case1
         let resp = cli.get("/admin?get_state").send().await;
         resp.assert_status_is_ok();
+        resp.assert_content_type("text/plain; charset=utf-8");
+        resp.assert_text("ACTIVE").await;
 
         // case2
         let resp = cli.get("/admin?update_state=unhealthy").send().await;
         resp.assert_status_is_ok();
+        resp.assert_text("OK").await;
+
+        let resp = cli.get("/admin?get_state=detail").send().await;
+        resp.assert_status_is_ok();
+        resp.assert_content_type("application/json; charset=utf-8");
+        let detail = resp.json().await;
+        let status = detail.value().object();
+        status.get("state").assert_string("UNHEALTHY");
+        status.get("active_applications").assert_i64(0);
+        status.get("safe_to_delete").assert_bool(false);
+        for field in ["inflight_requests", "received_bytes", "read_bytes"] {
+            assert!(status.get(field).i64() >= 0);
+        }
+        let resp = cli.get("/admin?get_state").send().await;
+        resp.assert_text("UNHEALTHY").await;
 
         // case3: illegal update_state request
         let resp = cli.get("/admin?update_state=unknown").send().await;
