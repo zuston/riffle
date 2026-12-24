@@ -181,7 +181,7 @@ def labels(name: str, component: str) -> dict[str, str]:
 
 
 def pod_monitor(meta: ClusterMetadata, settings: PodMonitorSpec) -> GenericNamespacedResource:
-    # Select the cluster, never a particular revision. Draining Pods still serve existing apps.
+    # Select the cluster, never a particular revision. Outgoing Pods still serve existing apps.
     return PodMonitor(
         metadata=ObjectMeta(
             name=f"{meta.name}-monitor", namespace=meta.namespace, labels=settings.labels
@@ -438,7 +438,7 @@ def resources(
                 by_alias=True,
                 exclude_none=True,
                 exclude_unset=True,
-                exclude={"replicas", "upgrade", "revision_history_limit"},
+                exclude={"replicas", "upgrade", "scale_down", "revision_history_limit"},
             )
         },
     )

@@ -29,6 +29,7 @@ spec:
         - {name: Direction, type: string, jsonPath: .status.upgrade.direction}
         - {name: Upgrade, type: string, jsonPath: .status.upgrade.phase}
         - {name: Decommissioned, type: integer, jsonPath: .status.upgrade.decommissionedWorkers}
+        - {name: ScaleDown, type: string, jsonPath: .status.scaleDown.phase}
         - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
       schema:
         openAPIV3Schema:
@@ -45,6 +46,33 @@ spec:
                 (has(oldSelf.status.upgrade.toImage) && self.spec.worker.image == oldSelf.status.upgrade.toImage)) &&
                 (oldSelf.status.upgrade.phase != 'Cleaning' || self.spec.worker == oldSelf.spec.worker))
               message: Keep the Worker count fixed and use one of the two active images. Wait for cleanup before changing Workers.
+            # A second edit can arrive after reducing replicas but before the operator
+            # records scaleDown. The last observed Pod count also covers that interval.
+            - rule: >-
+                (self.spec.worker.replicas == oldSelf.spec.worker.replicas &&
+                (!has(oldSelf.status) || (!has(oldSelf.status.scaleDown) &&
+                (has(oldSelf.status.upgrade) || !has(oldSelf.status.replicas) ||
+                oldSelf.status.replicas <= oldSelf.spec.worker.replicas)))) ||
+                (self.spec.worker.image == oldSelf.spec.worker.image &&
+                self.spec.worker.config == oldSelf.spec.worker.config &&
+                self.spec.worker.resources == oldSelf.spec.worker.resources &&
+                self.spec.worker.storage == oldSelf.spec.worker.storage &&
+                self.spec.worker.nodeSelector == oldSelf.spec.worker.nodeSelector &&
+                self.spec.worker.tolerations == oldSelf.spec.worker.tolerations &&
+                self.spec.worker.podAntiAffinity == oldSelf.spec.worker.podAntiAffinity &&
+                self.spec.worker.topologySpreadConstraints == oldSelf.spec.worker.topologySpreadConstraints &&
+                has(self.spec.worker.memoryCapacity) == has(oldSelf.spec.worker.memoryCapacity) &&
+                (!has(self.spec.worker.memoryCapacity) || self.spec.worker.memoryCapacity == oldSelf.spec.worker.memoryCapacity) &&
+                has(self.spec.worker.memoryCapacityRatio) == has(oldSelf.spec.worker.memoryCapacityRatio) &&
+                (!has(self.spec.worker.memoryCapacityRatio) || self.spec.worker.memoryCapacityRatio == oldSelf.spec.worker.memoryCapacityRatio) &&
+                has(self.spec.worker.disks) == has(oldSelf.spec.worker.disks) &&
+                (!has(self.spec.worker.disks) || self.spec.worker.disks == oldSelf.spec.worker.disks))
+              message: Change Worker runtime settings separately from scaling and wait for scale-down to finish.
+            - rule: >-
+                !has(oldSelf.status) || !has(oldSelf.status.scaleDown) ||
+                oldSelf.status.scaleDown.phase != 'Cleaning' ||
+                self.spec.worker.replicas == oldSelf.spec.worker.replicas
+              message: Wait for Worker scale-down cleanup before changing the replica count.
           properties:
             spec:
               type: object
@@ -216,19 +244,6 @@ spec:
                   type: object
                   required: [image, replicas]
                   x-kubernetes-validations:
-                    - rule: >-
-                        self.replicas == oldSelf.replicas ||
-                        (self.image == oldSelf.image && self.config == oldSelf.config &&
-                        self.resources == oldSelf.resources && self.storage == oldSelf.storage &&
-                        self.nodeSelector == oldSelf.nodeSelector && self.tolerations == oldSelf.tolerations &&
-                        self.podAntiAffinity == oldSelf.podAntiAffinity &&
-                        self.topologySpreadConstraints == oldSelf.topologySpreadConstraints &&
-                        has(self.memoryCapacity) == has(oldSelf.memoryCapacity) &&
-                        (!has(self.memoryCapacity) || self.memoryCapacity == oldSelf.memoryCapacity) &&
-                        has(self.memoryCapacityRatio) == has(oldSelf.memoryCapacityRatio) &&
-                        (!has(self.memoryCapacityRatio) || self.memoryCapacityRatio == oldSelf.memoryCapacityRatio) &&
-                        has(self.disks) == has(oldSelf.disks) && (!has(self.disks) || self.disks == oldSelf.disks))
-                      message: Change Worker settings and replica count separately.
                     - rule: "!(has(self.memoryCapacity) && has(self.memoryCapacityRatio))"
                       message: memoryCapacity and memoryCapacityRatio are mutually exclusive.
                     - rule: >-
@@ -278,6 +293,13 @@ spec:
                         rollbackWindow:
                           type: string
                           pattern: '^(0s|[1-9][0-9]{0,7}(ms|s|min|h|d))$'
+                    scaleDown:
+                      description: Graceful Worker scale-down policy. A timeout pauses removal.
+                      type: object
+                      default: {}
+                      properties:
+                        decommissionTimeout: {<<: *duration, default: 1d}
+                        decommissionStablePeriod: {<<: *duration, default: 1min}
                     nodeSelector: *nodeSelector
                     tolerations: *tolerations
                     podAntiAffinity:
@@ -357,9 +379,7 @@ spec:
                       type: integer
                       minimum: 1
                       maximum: 1000
-                      x-kubernetes-validations:
-                        - rule: self >= oldSelf
-                          message: Scale-down is disabled until Riffle supports safe draining.
+                      description: Desired Worker count. Lowering it decommissions Workers with the highest ordinals first.
                     memoryCapacityRatio:
                       description: Fraction of the per-worker memory limit used for shuffle storage. Defaults to 0.7. Without a limit, uses the request (default 256Mi).
                       type: number
@@ -423,6 +443,26 @@ spec:
                     lastAllocatedRevision: {type: integer, format: int64}
                     targetRevision: {type: integer, format: int64}
                     targetHash: {type: string}
+                scaleDown:
+                  type: object
+                  required: [phase, fromReplicas, toReplicas, workerUid, lowestOrdinal, workersToRemove, startedAt]
+                  properties:
+                    phase: {type: string}
+                    workerUid: {type: string}
+                    fromReplicas: {type: integer}
+                    toReplicas: {type: integer}
+                    lowestOrdinal: {type: integer}
+                    workersToRemove:
+                      description: Highest-ordinal Worker Pods selected for removal after decommission.
+                      type: array
+                      items: {type: string}
+                    startedAt: {type: string}
+                    decommissionStartedAt: {type: string}
+                    stableSince: {type: string}
+                    lastSample: {type: string}
+                    fingerprint: {type: string}
+                    decommissionedWorkers: {type: integer}
+                    remainingAppRegistrations: {type: integer}
                 upgrade:
                   type: object
                   required: [fromImage, phase]

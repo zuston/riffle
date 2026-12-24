@@ -145,8 +145,8 @@ riffle_kubectl get deployment riffle-operator
 ## Deploy a RiffleCluster
 
 Choose the demo or customize a manifest. Coordinators use [rolling
-updates](#upgrade-coordinators). Workers support [blue-green upgrades](#upgrade-workers) and
-[independent scale-out](#add-workers).
+updates](#upgrade-coordinators). Workers support [blue-green upgrades](#upgrade-workers),
+[scale-out](#add-workers) and [graceful scale-down](#remove-workers).
 
 Both image fields are required. They can point to different builds or to the
 same Riffle image containing both executables.
@@ -395,8 +395,8 @@ remote Workers. Expect buckets 0 through 3 with 2,500 rows each.
 desired counts. During scale-out you might see
 
 ```text
-NAME   PHASE     COORDINATORS   WORKERS   REGISTERED   REVISION   TARGET   DIRECTION   UPGRADE   DECOMMISSIONED   AGE
-demo   Pending   2/2            7/10      5/10         1                                                          30m
+NAME   PHASE     COORDINATORS   WORKERS   REGISTERED   REVISION   TARGET   DIRECTION   UPGRADE   DECOMMISSIONED   SCALEDOWN   AGE
+demo   Pending   2/2            7/10      5/10         1                                                                      30m
 ```
 
 `COORDINATORS` counts ready listeners. `WORKERS` counts ready Worker Pods.
@@ -409,6 +409,7 @@ connected Coordinator knows about five of the ten requested Workers.
 | Ready | All Workers are ready. Every Coordinator is serving and has all desired Workers registered. |
 | Degraded | All Workers are ready and at least one Coordinator can serve the full fleet. The Ready condition stays true. |
 | Pending | Startup is in progress, Workers are missing or no Coordinator can serve the full fleet. |
+| ScalingDown | The SCALEDOWN column shows the step. The current count may exceed the requested count until every outgoing Worker is safe to remove. |
 | Upgrading | The Ready condition gives the Coordinator rollout progress or Worker upgrade step. DIRECTION and DECOMMISSIONED refer only to Worker upgrades. |
 | Blocked | Check the condition message for a configuration, ownership or migration issue. |
 
@@ -441,7 +442,7 @@ spec:
 ```
 
 The operator maintains one `<cluster>-monitor` in the cluster's namespace.
-It selects only Worker Pods, including all live revisions during a drain.
+It selects only Worker Pods, including both revisions during decommission.
 Changing these settings leaves the Worker revision and Coordinator template
 unchanged. Disabling monitoring or deleting the cluster removes the owned
 monitor. A missing CRD or insufficient permissions set `PodMonitorReady=False`
@@ -456,7 +457,7 @@ if you set `spec.worker.config.metrics.push_gateway_endpoint`. Changes to
 the effective Worker TOML trigger a blue-green upgrade.
 
 Prometheus discovers Pods by cluster and component across all live revisions.
-The Worker label `revision` comes from `riffle.io/revision`. During a drain
+The Worker label `revision` comes from `riffle.io/revision`. During an upgrade
 or rollback, check each group separately with these PromQL queries.
 
 ```promql
@@ -498,7 +499,7 @@ minikube -p "$PROFILE" ssh --node="$NODE"
 
 To grow from two Workers to three, change `spec.worker.replicas` in the
 saved manifest and reapply it, or use the scale subresource below. Keep
-the manifest in sync. **Scale-down is disabled.**
+the manifest in sync.
 
 ```sh
 riffle_kubectl scale "rifflecluster/$CLUSTER" --replicas=3
@@ -507,6 +508,54 @@ riffle_kubectl get rifflecluster "$CLUSTER" --watch
 
 Wait for `Ready` with `WORKERS` and `REGISTERED` both at `3/3`. Press Ctrl-C
 to stop watching.
+
+### Remove Workers
+
+To go from ten Workers to eight, lower only `spec.worker.replicas` in the
+saved manifest or use the scale subresource. Keep at least one Worker and
+enough capacity for your jobs and their replication requirements.
+
+```sh
+riffle_kubectl scale "rifflecluster/$CLUSTER" --replicas=8
+riffle_kubectl get rifflecluster "$CLUSTER" -o json | jq '.status | {replicas, scaleDown, conditions}'
+```
+
+The operator keeps the StatefulSet at ten replicas while it decommissions
+Workers 8 and 9. All Coordinators must confirm that new assignments exclude
+these Workers. Existing applications can keep reading and writing their blocks.
+The [same checks as a blue-green upgrade](decommission.py) cover application
+registrations, in-flight requests, pending spills and quiet traffic counters.
+The operator rechecks the Pods and the requested count before lowering the
+StatefulSet size. The remaining Pods keep their identities and revision.
+
+The following fragment shows the optional policy defaults.
+
+```yaml
+spec:
+  worker:
+    replicas: 8
+    scaleDown:
+      decommissionTimeout: 1d
+      decommissionStablePeriod: 1min
+```
+
+Follow `status.scaleDown.workersToRemove` and
+`status.scaleDown.remainingAppRegistrations`. An operator restart resumes the
+operation and starts a fresh quiet period. A timeout pauses the operation
+without deleting Pods. Extend the timeout to cover elapsed time or restore
+the replica count.
+
+Before `status.scaleDown.phase` reaches `Cleaning`, you can change the target
+again. With ten original Workers, lowering the target from eight to six adds
+Workers 6 and 7 to the removal list. Raising it to nine restores Worker 8. Returning
+to ten cancels scale-down. A higher target restores the original group before
+adding Pods. Each new target resets the timeout and quiet period.
+
+Wait for cleanup to finish before changing the count again. Change Worker
+image, runtime configuration, resources, storage or placement separately,
+after scale-down completes. The replica count stays fixed during blue-green
+upgrades and rollbacks. Use the RiffleCluster for scaling. Editing its
+StatefulSet directly bypasses the decommission checks.
 
 ### Upgrade Coordinators
 
@@ -557,7 +606,7 @@ placement constraints. For example, two Workers with required host separation
 need four eligible hosts during the upgrade. Keep the replica count fixed.
 Changes to the effective Worker TOML, image, CPU or memory, storage, disks
 and placement create one new revision per update. Pin images by tag or digest.
-Changing only replica count, upgrade policy or history length leaves the
+Changing only replica count, lifecycle policy or history length leaves the
 revision unchanged. These optional settings show the defaults.
 
 ```yaml
@@ -604,7 +653,7 @@ riffle_kubectl get rifflecluster "$CLUSTER" -o json | jq '.status | {upgrade, co
 4. **Cleaning** requires every running old Worker and all Coordinators to report
    `DECOMMISSIONED`. Every old Worker must report zero applications, in-flight
    requests and pending spills. Read and write counters must stay unchanged
-   for the stable period. **Retaining** optionally keeps the drained fleet
+   for the stable period. **Retaining** optionally keeps the old Workers
    for the rollback window. The operator rechecks before removing the old
    StatefulSet and then its ConfigMap. The Coordinator endpoints stay the same. Wait for
    `Ready` at the new generation before another change.
@@ -643,13 +692,13 @@ CR=$(riffle_kubectl get rifflecluster "$CLUSTER" -o json)
 REV=$(jq -er '.status.worker.currentRevision' <<<"$CR")
 PREVIOUS=$(riffle_kubectl get controllerrevision "$CLUSTER-worker-r$REV" -o json | jq -ec '.data.worker')
 PATCH=$(jq -c --argjson previous "$PREVIOUS" '
-  [.spec.worker | {replicas,upgrade,revisionHistoryLimit} | del(.. | nulls)
+  [.spec.worker | {replicas,upgrade,scaleDown,revisionHistoryLimit} | del(.. | nulls)
    | {op:"replace",path:"/spec/worker",value:($previous + .)}]' <<<"$CR")
 riffle_kubectl patch rifflecluster "$CLUSTER" --type=json -p "$PATCH"
 ```
 
 During rollback the operator cancels decommission on the original Workers
-and verifies they are assignable across all Coordinators. It then drains
+and verifies they are assignable across all Coordinators. It then decommissions
 the replacement group, including jobs that arrived after the first switch.
 `status.upgrade.fromRevision` is the outgoing group and `toRevision` is the
 destination in either direction. A third configuration is blocked while
@@ -672,7 +721,7 @@ run Ruff and ty, and execute the unit tests. No Kubernetes cluster is required.
 
 To test real assignments and shuffle reads and writes, run the following
 after `make test` on an isolated two-node cluster with this operator installed.
-The test creates a temporary RiffleCluster, rolls back during drain, then
+The test creates a temporary RiffleCluster, rolls back during decommission, then
 upgrades again. It removes the cluster on success and leaves it for inspection
 on failure. Omit `--restart-operator` to leave the operator running throughout.
 
@@ -680,6 +729,11 @@ on failure. Omit `--restart-operator` to leave the operator running throughout.
 .venv/bin/python -m tests.worker_upgrade --context "$CTX" --namespace "$NS" \
   --image "$RIFFLE_IMAGE" --restart-operator
 ```
+
+Add `--scale-down` to start with four Workers and exercise scale-down before
+upgrading. The test holds an application on Worker 3 while it changes the
+target, checks both Coordinators, cancels, then scales down to two Workers. It
+checks that the remaining Pod UIDs and revision stay unchanged.
 
 To also verify PodMonitor discovery, add the following arguments to the
 Worker test. Use a Prometheus Pod reachable through the Kubernetes Pod

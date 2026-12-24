@@ -13,21 +13,23 @@ from lightkube.types import CascadeType
 from pydantic import ValidationError
 
 from controller import retire
+from decommission import (
+    Blocked,
+    Peers,
+    Registration,
+    WorkerStatus,
+    never_started,
+    seconds,
+    worker_id,
+)
 from models import ClusterMetadata, ClusterSpec, UpgradeSettings, WorkerSpec
 from resources import HTTP_PORT, REVISION, SPEC_HASH, resources, worker_config
 from upgrade import (
-    Blocked,
-    Peers,
     Progress,
-    Registration,
     Revision,
-    WorkerStatus,
     advance,
-    never_started,
     plan_revision,
-    seconds,
     select_revision,
-    worker_id,
 )
 
 OLD = Revision("demo-worker", "old", 1, "v1", 2, False, "hash1", "demo-worker-config-r1")
@@ -234,7 +236,7 @@ class WorkerAdminTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValidationError):
                 await self.peers.activate("worker")
 
-    async def test_rollback_cancels_both_draining_and_idle_workers(self) -> None:
+    async def test_rollback_cancels_both_decommissioning_and_idle_workers(self) -> None:
         for state in ("DECOMMISSIONING", "DECOMMISSIONED"):
             with (
                 patch.object(self.peers, "get", return_value=state),
@@ -399,7 +401,7 @@ class BlueGreenTests(unittest.IsolatedAsyncioTestCase):
         self.peers.activate.assert_any_await("d", revert=True)
         self.peers.exclude.assert_not_awaited()
 
-    async def test_same_image_reversal_drains_new_apps_and_resets_old_window(self) -> None:
+    async def test_same_image_reversal_waits_for_new_apps_and_resets_old_window(self) -> None:
         candidate = replace(NEW, image=OLD.image)
         forward = Progress.resume(OLD, candidate, None)
         forward.activation_started = True
@@ -435,7 +437,7 @@ class BlueGreenTests(unittest.IsolatedAsyncioTestCase):
         await self.step(31)
         self.assertEqual(self.progress.phase, "Cleaning")
 
-    async def test_pending_workers_never_skip_drain_after_activation(self) -> None:
+    async def test_pending_workers_never_skip_decommission_after_activation(self) -> None:
         forward = Progress.resume(OLD, NEW, None)
         for activated in (False, True):
             forward.activation_started = activated
@@ -459,7 +461,7 @@ class BlueGreenTests(unittest.IsolatedAsyncioTestCase):
     async def test_restart_requires_fresh_quiet_time_before_rollback_window(self) -> None:
         self.settings.rollback_window = "20s"
         await self.step()
-        with patch("upgrade.OBSERVER", "another-process"):
+        with patch("decommission.OBSERVER", "another-process"):
             await self.step(10)
             self.assertEqual(self.progress.phase, "Decommissioning")
             await self.step(20)

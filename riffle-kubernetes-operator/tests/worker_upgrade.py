@@ -88,6 +88,11 @@ def main() -> None:
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument(
+        "--scale-down",
+        action="store_true",
+        help="Exercise retargeting and cancellation with four Workers before the upgrade.",
+    )
+    parser.add_argument(
         "--prometheus-pod",
         metavar="NAMESPACE/NAME",
         help="Verify live scrapes via the Kubernetes Pod proxy to Prometheus on port 9090.",
@@ -98,7 +103,7 @@ def main() -> None:
     parser.add_argument(
         "--restart-operator",
         action="store_true",
-        help="Restart the namespace's riffle-operator during drain. Use in an isolated test cluster only.",
+        help="Restart the namespace's riffle-operator during decommission. Use in an isolated test cluster only.",
     )
     args = parser.parse_args()
     kubectl = ["kubectl", "--context", args.context, "-n", args.namespace]
@@ -142,8 +147,9 @@ def main() -> None:
                 "monitoring": monitoring,
                 "coordinator": {"image": args.image},
                 "worker": {
-                    "replicas": 2,
+                    "replicas": 4 if args.scale_down else 2,
                     "image": args.image,
+                    "scaleDown": {"decommissionStablePeriod": "6s"},
                     "upgrade": {"decommissionStablePeriod": "6s"},
                 },
             },
@@ -162,10 +168,10 @@ def main() -> None:
                 app.read()
             cr = json.loads(kube("get", cluster, "-o", "json"))
             status = cr.get("status", {})
-            upgrade = status.get("upgrade", {})
+            upgrade = status.get("upgrade") or status.get("scaleDown", {})
             info = (
                 status.get("phase"),
-                upgrade.get("direction"),
+                upgrade.get("direction", upgrade.get("toReplicas")),
                 upgrade.get("phase"),
                 upgrade.get("remainingAppRegistrations"),
             )
@@ -194,7 +200,7 @@ def main() -> None:
         )
         change(snapshot["data"]["worker"].get("config", {}))
 
-    def draining(status: dict, direction: str) -> bool:
+    def decommissioning(status: dict, direction: str) -> bool:
         upgrade = status.get("upgrade", {})
         return (
             upgrade.get("direction") == direction
@@ -203,10 +209,10 @@ def main() -> None:
             and upgrade["decommissionedWorkers"] == 1
         )
 
-    def check_assignments(pod_prefix: str) -> None:
+    def check_assignments(pod_prefix: str, count: int = 2) -> None:
         expected = {
             kube("get", "pod", f"{pod_prefix}-{i}", "-o", "jsonpath={.status.podIP}")
-            for i in range(2)
+            for i in range(count)
         }
         for peer in peers:
             response = peer.getShuffleAssignments(
@@ -216,14 +222,89 @@ def main() -> None:
                     partitionNum=8,
                     partitionNumPerRange=1,
                     dataReplica=1,
-                    assignmentShuffleServerNumber=2,
+                    assignmentShuffleServerNumber=8,
                 ),
                 timeout=5,
             )
             assert response.status == rss.SUCCESS, response
             actual = {s.ip for a in response.assignments for s in a.server}
             assert actual == expected, (actual, expected)
-        print(f"Both Coordinators assigned only {pod_prefix}", flush=True)
+        print(f"Both Coordinators assigned only {pod_prefix} ordinals 0..{count - 1}", flush=True)
+
+    def reject(worker: dict, reason: str) -> None:
+        result = subprocess.run(
+            [
+                *kubectl,
+                "patch",
+                cluster,
+                "--type=merge",
+                "--dry-run=server",
+                "-p",
+                json.dumps({"spec": {"worker": worker}}),
+            ],
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        assert result.returncode and reason in result.stderr, result
+        print(f"Rejected {worker} during the conflicting operation", flush=True)
+
+    def restart_operator() -> None:
+        kube("rollout", "restart", "deployment/riffle-operator")
+        kube("rollout", "status", "deployment/riffle-operator", "--timeout=25s")
+        print("Operator restarted while a Worker still held application data", flush=True)
+
+    def scale_down() -> None:
+        def scale(count: int) -> None:
+            kube("scale", cluster, f"--replicas={count}")
+
+        def scale_and_wait(count: int) -> None:
+            scale(count)
+            result = wait(
+                lambda s: (
+                    s.get("scaleDown", {}).get("phase") == "Decommissioning"
+                    and s["scaleDown"].get("remainingAppRegistrations") == 1
+                    and s["scaleDown"]["decommissionedWorkers"] == 3 - count
+                )
+            )
+            assert result["scaleDown"]["workersToRemove"] == [f"{old}-{i}" for i in range(count, 4)]
+            assert result["replicas"] == 4
+            assert kube("get", "sts", old, "-o", "jsonpath={.spec.replicas}") == "4"
+            check_assignments(old, count)
+            held.write()
+
+        def uids(count: int) -> list[str]:
+            return [
+                kube("get", "pod", f"{old}-{i}", "-o", "jsonpath={.metadata.uid}")
+                for i in range(count)
+            ]
+
+        before = uids(4)
+        check_assignments(old, 4)
+        with forward(f"{old}-3", 21100) as channel:
+            held = Application(channel, "before-scale-down")
+            apps.append(held)
+            scale_and_wait(3)
+            reject({"image": "blocked:local"}, "Change Worker runtime settings")
+            reject({"config": config}, "Change Worker runtime settings")
+            scale_and_wait(2)
+            if args.restart_operator:
+                restart_operator()
+            scale_and_wait(3)
+            scale(4)
+            wait(lambda s: s["phase"] == "Ready" and "scaleDown" not in s)
+            assert uids(4) == before
+            check_assignments(old, 4)
+            held.write()
+            scale_and_wait(2)
+            held.unregister()
+            apps.clear()
+        result = wait(lambda s: s["phase"] == "Ready" and "scaleDown" not in s)
+        assert result["replicas"] == result["registeredReplicas"] == 2
+        assert result["worker"] == {"currentRevision": 1, "lastAllocatedRevision": 1}
+        assert uids(2) == before[:2]
+        assert not kube("get", "pod", f"{old}-2", f"{old}-3", "--ignore-not-found")
+        print("Scale-down preserved the surviving Pods and Worker revision", flush=True)
 
     def check_config(pod: str, expected: int) -> None:
         config = kube("exec", pod, "-c", "worker", "--", "cat", "/etc/riffle/worker.toml")
@@ -285,31 +366,32 @@ def main() -> None:
     config = {"runtime_config": {"read_thread_num": 4}}
     with ExitStack() as stack:
         wait(lambda s: s["phase"] == "Ready")
-        check_scrapes(1)
         peers = [
             CoordinatorServerStub(stack.enter_context(forward(f"{name}-coordinator-{i}", 21000)))
             for i in range(2)
         ]
+        if args.scale_down:
+            scale_down()
+        check_scrapes(1)
         check_assignments(old)
         first = Application(stack.enter_context(forward(f"{old}-0", 21100)), "before-upgrade")
         apps.append(first)
         change(config)
-        status = wait(lambda s: draining(s, "Forward"))
+        status = wait(lambda s: decommissioning(s, "Forward"))
+        reject({"replicas": 1}, "Keep the Worker count fixed")
         assert status["upgrade"]["fromImage"] == status["upgrade"]["toImage"]
         assert status["upgrade"]["fromHash"] != status["upgrade"]["toHash"]
         check_assignments(new)
         check_config(f"{old}-0", 2)
         check_config(f"{new}-0", 4)
         if args.restart_operator:
-            kube("rollout", "restart", "deployment/riffle-operator")
-            kube("rollout", "status", "deployment/riffle-operator", "--timeout=25s")
-            print("Operator restarted while the first Worker still held application data")
+            restart_operator()
         first.write()
         second = Application(stack.enter_context(forward(f"{new}-0", 21100)), "during-upgrade")
         apps.append(second)
         check_scrapes(1, 2)
         rollback(1)
-        reverted = wait(lambda s: draining(s, "Rollback"))
+        reverted = wait(lambda s: decommissioning(s, "Rollback"))
         assert reverted["upgrade"]["toUid"] == status["upgrade"]["fromUid"]
         assert reverted["upgrade"]["fromUid"] == status["upgrade"]["toUid"]
         check_assignments(old)
