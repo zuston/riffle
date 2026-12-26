@@ -24,6 +24,7 @@ use crate::app_manager::request_context::{
 };
 use crate::app_manager::AppManagerRef;
 use crate::client_configs::ClientRssConf;
+use crate::config::StorageType;
 use crate::constant::StatusCode;
 use crate::error::WorkerError;
 use crate::grpc::protobuf::uniffle::shuffle_server_internal_server::ShuffleServerInternal;
@@ -35,11 +36,12 @@ use crate::grpc::protobuf::uniffle::{
     GetLocalShuffleDataResponse, GetLocalShuffleIndexRequest, GetLocalShuffleIndexResponse,
     GetMemoryShuffleDataRequest, GetMemoryShuffleDataResponse, GetShuffleResultForMultiPartRequest,
     GetShuffleResultForMultiPartResponse, GetShuffleResultRequest, GetShuffleResultResponse,
-    ReportShuffleResultRequest, ReportShuffleResultResponse, RequireBufferRequest,
-    RequireBufferResponse, SendShuffleDataRequest, SendShuffleDataResponse, ShuffleCommitRequest,
-    ShuffleCommitResponse, ShuffleData, ShuffleRegisterRequest, ShuffleRegisterResponse,
-    ShuffleUnregisterByAppIdRequest, ShuffleUnregisterByAppIdResponse, ShuffleUnregisterRequest,
-    ShuffleUnregisterResponse, TaskAttemptIdToRecords,
+    ListRemoteFileSetRequest, ListRemoteFileSetResponse, ReportShuffleResultRequest,
+    ReportShuffleResultResponse, RequireBufferRequest, RequireBufferResponse,
+    SendShuffleDataRequest, SendShuffleDataResponse, ShuffleCommitRequest, ShuffleCommitResponse,
+    ShuffleData, ShuffleRegisterRequest, ShuffleRegisterResponse, ShuffleUnregisterByAppIdRequest,
+    ShuffleUnregisterByAppIdResponse, ShuffleUnregisterRequest, ShuffleUnregisterResponse,
+    TaskAttemptIdToRecords,
 };
 use crate::id_layout::to_layout;
 use crate::metric::{
@@ -479,6 +481,41 @@ impl ShuffleServer for DefaultShuffleServer {
         }))
     }
 
+    async fn list_remote_file_set(
+        &self,
+        request: Request<ListRemoteFileSetRequest>,
+    ) -> Result<Response<ListRemoteFileSetResponse>, Status> {
+        #[cfg(feature = "gcs")]
+        if self.app_manager_ref.get_config().store_type.contains_gcs() {
+            let req = request.into_inner();
+            let app_id = ApplicationId::from(&req.app_id);
+            let uid = PartitionUId::new(&app_id, req.shuffle_id, req.partition_id);
+            let result = match self.app_manager_ref.get_app(&app_id) {
+                Some(app) => app.list_remote_files(&uid),
+                None => Ok(None),
+            };
+            let (status, ret_msg, files) = match result {
+                Ok(Some(files)) => (StatusCode::SUCCESS, String::new(), files),
+                Ok(None) => (
+                    StatusCode::NO_REGISTER,
+                    "Application is not registered on this worker".to_string(),
+                    vec![],
+                ),
+                Err(err) => (StatusCode::INTERNAL_ERROR, err.to_string(), vec![]),
+            };
+            return Ok(Response::new(ListRemoteFileSetResponse {
+                status: status.into(),
+                ret_msg,
+                files,
+            }));
+        }
+        Ok(Response::new(ListRemoteFileSetResponse {
+            status: StatusCode::INVALID_STORAGE.into(),
+            ret_msg: "Object storage is disabled".to_string(),
+            ..Default::default()
+        }))
+    }
+
     async fn get_local_shuffle_index(
         &self,
         request: Request<GetLocalShuffleIndexRequest>,
@@ -811,6 +848,11 @@ impl ShuffleServer for DefaultShuffleServer {
         &self,
         request: Request<GetShuffleResultForMultiPartRequest>,
     ) -> Result<Response<GetShuffleResultForMultiPartResponse>, Status> {
+        let config = self.app_manager_ref.get_config();
+        let gcs = config
+            .gcs_store
+            .as_ref()
+            .filter(|_| config.store_type.contains_gcs());
         let req = request.into_inner();
         let raw_app_id = req.app_id;
         let app_id = ApplicationId::from(raw_app_id.as_str());
@@ -828,8 +870,7 @@ impl ShuffleServer for DefaultShuffleServer {
             return Ok(Response::new(GetShuffleResultForMultiPartResponse {
                 status: StatusCode::NO_REGISTER.into(),
                 ret_msg: "No such app in this shuffle server".to_string(),
-                serialized_bitmap: Default::default(),
-                partition_stats: vec![],
+                ..Default::default()
             }));
         }
         let app = app.unwrap();
@@ -854,14 +895,16 @@ impl ShuffleServer for DefaultShuffleServer {
                 Ok(Response::new(GetShuffleResultForMultiPartResponse {
                     status: StatusCode::INTERNAL_ERROR.into(),
                     ret_msg: format!("{:?}", &e),
-                    serialized_bitmap: Default::default(),
-                    partition_stats: vec![],
+                    ..Default::default()
                 }))
             }
             Ok(shuffle_result) => Ok(Response::new(GetShuffleResultForMultiPartResponse {
                 status: 0,
                 ret_msg: "".to_string(),
                 serialized_bitmap: shuffle_result.serialized_block_ids,
+                local_file_enabled: gcs
+                    .map(|_| StorageType::contains_localfile(&config.store_type)),
+                object_storage_root: gcs.map(|storage| storage.root.clone()).unwrap_or_default(),
                 partition_stats: shuffle_result
                     .partition_stats
                     .into_iter()

@@ -72,6 +72,9 @@ impl ApplicationInfo {
                 .localfile_bytes
                 .saturating_add(snapshot.localfile_bytes);
             stats.hdfs_bytes = stats.hdfs_bytes.saturating_add(snapshot.hdfs_bytes);
+            stats.object_storage_bytes = stats
+                .object_storage_bytes
+                .saturating_add(snapshot.object_storage_bytes);
         }
 
         ApplicationSnapshot {

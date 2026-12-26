@@ -87,6 +87,18 @@ impl MemoryStoreConfig {
 // =========================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GcsStoreConfig {
+    /// Bucket and optional common key prefix, e.g. gs://my-bucket/shuffle.
+    pub root: String,
+    #[serde(default = "default_gcs_concurrency")]
+    pub max_concurrency: usize,
+}
+
+fn default_gcs_concurrency() -> usize {
+    8
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HdfsStoreConfig {
     #[serde(default = "as_default_max_concurrency")]
     pub max_concurrency: usize,
@@ -486,6 +498,7 @@ pub struct Config {
     pub memory_store: Option<MemoryStoreConfig>,
     pub localfile_store: Option<LocalfileStoreConfig>,
     pub hdfs_store: Option<HdfsStoreConfig>,
+    pub gcs_store: Option<GcsStoreConfig>,
 
     #[serde(default = "as_default_storage_type")]
     pub store_type: StorageType,
@@ -799,6 +812,9 @@ pub enum StorageType {
     HDFS = 4,
     MEMORY_HDFS = 5,
     MEMORY_LOCALFILE_HDFS = 7,
+    GCS = 8,
+    MEMORY_GCS = 9,
+    MEMORY_LOCALFILE_GCS = 11,
 }
 
 impl Default for StorageType {
@@ -816,6 +832,10 @@ impl StorageType {
     pub fn contains_memory(storage_type: &StorageType) -> bool {
         let val = *storage_type as u8;
         val & *&StorageType::MEMORY as u8 != 0
+    }
+
+    pub fn contains_gcs(&self) -> bool {
+        *self as u8 & Self::GCS as u8 != 0
     }
 
     pub fn contains_hdfs(storage_type: &StorageType) -> bool {
