@@ -52,7 +52,7 @@ impl ObjectStorage {
         }
         let operator = Operator::new(builder)
             .expect("Failed to initialize GCS storage")
-            .layer(TimeoutLayer::new().with_io_timeout(Duration::from_secs(120)))
+            .layer(TimeoutLayer::new().with_io_timeout(Duration::from_secs(conf.io_timeout_sec)))
             .finish();
         Self {
             operator,
