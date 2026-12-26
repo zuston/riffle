@@ -35,7 +35,7 @@ use crate::store::hdfs::HdfsStore;
 use crate::store::localfile::LocalFileStore;
 use crate::store::memory::MemoryStore;
 #[cfg(feature = "gcs")]
-use crate::store::object_storage::ObjectStorage;
+use crate::store::object::ObjectStore;
 
 use crate::store::{Persistent, RequireBufferResponse, ResponseData, ResponseDataIndex, Store};
 use anyhow::{anyhow, Result};
@@ -93,7 +93,7 @@ impl PersistentStore for HdfsStore {
 }
 
 #[cfg(feature = "gcs")]
-impl PersistentStore for ObjectStorage {
+impl PersistentStore for ObjectStore {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -173,7 +173,7 @@ impl HybridStore {
             #[cfg(feature = "gcs")]
             {
                 let conf = config.gcs_store.expect("Missing [gcs_store] configuration");
-                persistent_stores.push_back(Arc::new(ObjectStorage::from(conf)));
+                persistent_stores.push_back(Arc::new(ObjectStore::from(conf)));
             }
         }
 
@@ -468,7 +468,7 @@ impl HybridStore {
         let store = self.cold_store.as_ref().or(self.warm_store.as_ref())?;
         store
             .as_any()
-            .downcast_ref::<ObjectStorage>()?
+            .downcast_ref::<ObjectStore>()?
             .list_remote_files(uid)
     }
 

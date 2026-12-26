@@ -28,13 +28,13 @@ use crate::store::spill::hierarchy_event_bus::MAX_CONCURRENCY;
 type ShuffleId = i32;
 type PartitionId = i32;
 
-pub struct ObjectStorage {
+pub struct ObjectStore {
     operator: Operator,
     max_concurrency: usize,
     catalogs: DDashMap<ApplicationId, RemoteFileCatalog>,
 }
 
-impl ObjectStorage {
+impl ObjectStore {
     pub fn from(conf: GcsStoreConfig) -> Self {
         let location = conf
             .root
@@ -74,10 +74,10 @@ impl ObjectStorage {
     }
 }
 
-impl Persistent for ObjectStorage {}
+impl Persistent for ObjectStore {}
 
 #[async_trait]
-impl Store for ObjectStorage {
+impl Store for ObjectStore {
     fn initialize(self: Arc<Self>) -> Result<(), WorkerError> {
         Ok(())
     }
@@ -238,8 +238,8 @@ mod tests {
     use crate::store::Block;
     use bytes::Bytes;
 
-    fn memory_store(app_id: &ApplicationId) -> Result<ObjectStorage> {
-        let store = ObjectStorage {
+    fn memory_store(app_id: &ApplicationId) -> Result<ObjectStore> {
+        let store = ObjectStore {
             operator: Operator::new(services::Memory::default())?.finish(),
             max_concurrency: 2,
             catalogs: Default::default(),
