@@ -92,10 +92,16 @@ pub struct GcsStoreConfig {
     pub root: String,
     #[serde(default = "default_gcs_concurrency")]
     pub max_concurrency: usize,
+    #[serde(default = "default_gcs_io_timeout_sec")]
+    pub io_timeout_sec: u64,
 }
 
 fn default_gcs_concurrency() -> usize {
     8
+}
+
+fn default_gcs_io_timeout_sec() -> u64 {
+    120
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -916,7 +922,8 @@ impl Config {
 mod test {
     use crate::config::{
         as_default_app_heartbeat_timeout_min, as_default_write_concurrency_per_disk, Config,
-        MemoryStoreConfig, RpcVersion, RuntimeConfig, StorageType, UrpcConfig, UrpcWriteMode,
+        GcsStoreConfig, MemoryStoreConfig, RpcVersion, RuntimeConfig, StorageType, UrpcConfig,
+        UrpcWriteMode,
     };
     use crate::store::mem::buffer::BufferType;
     use bytesize::ByteSize;
@@ -940,6 +947,17 @@ mod test {
         let config =
             Config::create_mem_localfile_config(100, "20g".to_string(), "/tmp/a".to_string());
         println!("{:#?}", config);
+    }
+
+    #[test]
+    fn gcs_io_timeout_defaults_to_120_seconds_and_can_be_overridden() {
+        let root = r#"root = "gs://my-bucket/shuffle""#;
+        let default: GcsStoreConfig = toml::from_str(root).unwrap();
+        let custom: GcsStoreConfig =
+            toml::from_str(&format!("{root}\nio_timeout_sec = 30")).unwrap();
+
+        assert_eq!(default.io_timeout_sec, 120);
+        assert_eq!(custom.io_timeout_sec, 30);
     }
 
     #[test]
