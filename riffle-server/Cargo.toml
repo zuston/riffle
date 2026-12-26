@@ -54,6 +54,8 @@ memory-prof = [
 
 hdfs = ["dep:hdfs-native"]
 
+gcs = ["dep:opendal", "opendal/services-gcs", "dep:uuid"]
+
 hdrs = ["hdfs", "dep:hdrs"]
 
 allocator-analysis = ["dep:cap"]
@@ -98,6 +100,8 @@ poem = { workspace = true }
 pprof = { workspace = true, features = ["flamegraph", "protobuf-codec", "protobuf"] }
 tempfile = { workspace = true }
 once_cell = { workspace = true }
+opendal = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 tower = { workspace = true, features = ["util", "load-shed"] }
 hyper = { workspace = true }
 pin-project-lite = { workspace = true }

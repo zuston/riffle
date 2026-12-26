@@ -293,6 +293,7 @@ impl AppManager {
                     memory_size: to_i64(stats.memory_bytes),
                     local_total_size: to_i64(stats.localfile_bytes),
                     hadoop_total_size: to_i64(stats.hdfs_bytes),
+                    object_storage_size: to_i64(stats.object_storage_bytes),
                     total_size: to_i64(stats.received_bytes),
                     ..Default::default()
                 }

@@ -25,6 +25,7 @@ service ShuffleServer {
   rpc unregisterShuffle(ShuffleUnregisterRequest) returns (ShuffleUnregisterResponse);
   rpc unregisterShuffleByAppId(ShuffleUnregisterByAppIdRequest) returns (ShuffleUnregisterByAppIdResponse);
   rpc sendShuffleData (SendShuffleDataRequest) returns (SendShuffleDataResponse);
+  rpc listRemoteFileSet (ListRemoteFileSetRequest) returns (ListRemoteFileSetResponse);
   rpc getLocalShuffleIndex (GetLocalShuffleIndexRequest) returns (GetLocalShuffleIndexResponse);
   rpc getLocalShuffleData (GetLocalShuffleDataRequest) returns (GetLocalShuffleDataResponse);
   rpc getMemoryShuffleData (GetMemoryShuffleDataRequest) returns (GetMemoryShuffleDataResponse);
@@ -86,6 +87,25 @@ message GetLocalShuffleDataResponse {
   bytes data = 1;
   StatusCode status = 2;
   string retMsg = 3;
+}
+
+// One immutable object. Block offsets are relative to the start of this object.
+message RemoteFile {
+  string path = 1;       // Key relative to the worker's object storage root.
+  int64 dataLength = 2;  // Also the start of the index.
+  int64 indexLength = 3;
+}
+
+message ListRemoteFileSetRequest {
+  string appId = 1;
+  int32 shuffleId = 2;
+  int32 partitionId = 3;
+}
+
+message ListRemoteFileSetResponse {
+  StatusCode status = 1;
+  string retMsg = 2;
+  repeated RemoteFile files = 3;
 }
 
 message GetMemoryShuffleDataRequest {
@@ -172,6 +192,10 @@ message GetShuffleResultForMultiPartResponse {
   string retMsg = 2;
   bytes serializedBitmap = 3;
   repeated PartitionStats partitionStats = 4;
+  // Empty for workers without object storage. Credentials stay local to the reader.
+  string objectStorageRoot = 5;
+  // A partition can have both local files and remote objects on this worker.
+  optional bool localFileEnabled = 6;
 }
 
 message PartitionStats {
@@ -310,6 +334,7 @@ message ApplicationInfo {
   int64 hadoopFileNum = 6;
   int64 hadoopTotalSize = 7;
   int64 totalSize = 8;
+  int64 objectStorageSize = 9;
 }
 
 message ShuffleServerHeartBeatRequest {

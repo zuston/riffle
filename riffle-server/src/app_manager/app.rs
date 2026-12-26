@@ -16,6 +16,8 @@ use crate::config_ref::{ByteString, ConfigOption};
 use crate::constant::ALL_LABEL;
 use crate::ddashmap::DDashMap;
 use crate::error::WorkerError;
+#[cfg(feature = "gcs")]
+use crate::grpc::protobuf::uniffle::RemoteFile;
 use crate::metric::{
     BLOCK_ID_NUMBER, GAUGE_HUGE_PARTITION_NUMBER, GAUGE_PARTITION_NUMBER, HARD_SPLIT_COUNTER,
     TOTAL_HUGE_PARTITION_NUMBER, TOTAL_HUGE_PARTITION_REQUIRE_BUFFER_FAILED,
@@ -200,6 +202,15 @@ impl App {
     pub fn register_shuffle(&self, shuffle_id: i32) -> anyhow::Result<()> {
         self.heartbeat()?;
         Ok(())
+    }
+
+    #[cfg(feature = "gcs")]
+    pub(crate) fn list_remote_files(
+        &self,
+        uid: &PartitionUId,
+    ) -> anyhow::Result<Option<Vec<RemoteFile>>> {
+        self.heartbeat()?;
+        Ok(self.store.list_remote_files(uid))
     }
 
     pub fn is_partition_split_triggered(&self) -> bool {
