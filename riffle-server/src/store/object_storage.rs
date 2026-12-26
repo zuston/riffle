@@ -228,3 +228,134 @@ impl RemoteFileCatalog {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_manager::app_stats::AppStats;
+    use crate::app_manager::purge_event::PurgeReason;
+    use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
+    use crate::store::Block;
+    use bytes::Bytes;
+
+    fn memory_store(app_id: &ApplicationId) -> Result<ObjectStorage> {
+        let store = ObjectStorage {
+            operator: Operator::new(services::Memory::default())?.finish(),
+            max_concurrency: 2,
+            catalogs: Default::default(),
+        };
+        store.register_app(RegisterAppContext {
+            app_id: app_id.to_string(),
+            app_config_options: Default::default(),
+        })?;
+        Ok(store)
+    }
+
+    fn block(block_id: i64, data: &'static [u8]) -> Block {
+        Block {
+            block_id,
+            length: data.len() as i32,
+            uncompress_length: data.len() as i32,
+            crc: crc32fast::hash(data) as i64,
+            data: Bytes::from_static(data),
+            task_attempt_id: block_id + 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn read_spilled_blocks_by_index_and_purge_app() -> Result<()> {
+        let app_id = ApplicationId::mock();
+        let store = memory_store(&app_id)?;
+        let uid = PartitionUId::new(&app_id, 1, 2);
+        let stats = AppStats::default();
+        assert!(store.list_remote_files(&uid).unwrap().is_empty());
+
+        let blocks = vec![block(1, b"abc"), block(2, b"defgh")];
+        store
+            .insert(WritingViewContext::new(
+                uid.clone(),
+                blocks.clone(),
+                stats.clone(),
+            ))
+            .await?;
+        let files = store.list_remote_files(&uid).unwrap();
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.data_length, 8);
+        assert_eq!(file.index_length as usize, blocks.len() * INDEX_BLOCK_SIZE);
+        assert_eq!(stats.snapshot().object_storage_bytes, 8);
+
+        // Readers fetch the trailing index first, then the ranges it describes.
+        let mut index = store
+            .operator
+            .read_with(&file.path)
+            .range(file.data_length as u64..)
+            .await?
+            .to_bytes();
+        assert_eq!(index.len() as i64, file.index_length);
+        let mut offset = 0;
+        for block in blocks {
+            let entry = IndexCodec::decode(index.split_to(INDEX_BLOCK_SIZE))?;
+            assert_eq!(entry.offset, offset);
+            assert_eq!(entry.length, block.length);
+            assert_eq!(entry.uncompress_length, block.uncompress_length);
+            assert_eq!(entry.block_id, block.block_id);
+            assert_eq!(entry.task_attempt_id, block.task_attempt_id);
+            assert_eq!(entry.crc, block.crc);
+
+            let start = entry.offset as u64;
+            let data = store
+                .operator
+                .read_with(&file.path)
+                .range(start..start + entry.length as u64)
+                .await?;
+            assert_eq!(data.to_bytes(), block.data);
+            offset += block.length as i64;
+        }
+
+        let reason = PurgeReason::APP_LEVEL_EXPLICIT_UNREGISTER(app_id);
+        store
+            .purge(&PurgeDataContext::new(&reason, stats.clone()))
+            .await?;
+        assert!(store.list_remote_files(&uid).is_none());
+        assert!(!store.operator.exists(&file.path).await?);
+        assert_eq!(stats.snapshot().object_storage_bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn purge_shuffle_only_deletes_its_own_spills() -> Result<()> {
+        let app_id = ApplicationId::mock();
+        let store = memory_store(&app_id)?;
+        let uid = PartitionUId::new(&app_id, 1, 0);
+        let other = PartitionUId::new(&app_id, 2, 0);
+        let stats = AppStats::default();
+        for (partition, id) in [(&uid, 1), (&uid, 2), (&other, 3)] {
+            store
+                .insert(WritingViewContext::new(
+                    partition.clone(),
+                    vec![block(id, b"data")],
+                    stats.clone(),
+                ))
+                .await?;
+        }
+        let files = store.list_remote_files(&uid).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_ne!(files[0].path, files[1].path);
+        let remaining = store.list_remote_files(&other).unwrap();
+        assert_eq!(remaining.len(), 1);
+
+        let reason = PurgeReason::SHUFFLE_LEVEL_EXPLICIT_UNREGISTER(app_id, uid.shuffle_id);
+        store
+            .purge(&PurgeDataContext::new(&reason, stats.clone()))
+            .await?;
+        assert!(store.list_remote_files(&uid).unwrap().is_empty());
+        for file in files {
+            assert!(!store.operator.exists(&file.path).await?);
+        }
+        assert_eq!(store.list_remote_files(&other).unwrap(), remaining);
+        assert!(store.operator.exists(&remaining[0].path).await?);
+        assert_eq!(stats.snapshot().object_storage_bytes, 4);
+        Ok(())
+    }
+}
