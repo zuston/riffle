@@ -1,5 +1,4 @@
 /target
-/riffle-client/tests/s3/target
 .DS_Store
 .idea
 .vscode

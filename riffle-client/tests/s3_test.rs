@@ -1,14 +1,16 @@
-//! Run with `cargo test --manifest-path riffle-client/tests/s3/Cargo.toml --locked --test s3_test`.
-//! RustFS, the coordinator, the worker and the client share this test process.
+//! Run with `cargo test -p riffle-client --features s3-test --test s3_test --locked`.
+//! s3s-fs, the coordinator, the worker and the client share this test process.
 
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::time::Duration;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use aws_sdk_s3::config::{Credentials, Region};
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::{TryFutureExt, TryStreamExt};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as HttpServer;
 use riffle_client::{
     Endpoint, ManagerRpcService, ReadTaskInfo, ShuffleKey, ShuffleManager,
     ShuffleManagerServiceServer, ShuffleReader, ShuffleWriter, WriteTaskInfo,
@@ -21,7 +23,9 @@ use riffle_server::grpc::protobuf::uniffle::{
     shuffle_server_client::ShuffleServerClient, ListRemoteFileSetRequest, StatusCode,
 };
 use riffle_server::server::Server;
-use rustfs::embedded::{find_available_port, RustFSServerBuilder};
+use s3s::auth::SimpleAuth;
+use s3s::service::S3ServiceBuilder;
+use s3s_fs::FileSystem;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
@@ -35,12 +39,14 @@ const REGION: &str = "us-east-1";
 const SPILL_BYTES: u64 = 128;
 const S3_SPILL_BYTES: u64 = 512;
 
-#[test]
-fn memory_localfile_s3_test() -> Result<()> {
-    // This test has a dedicated process. Configure OpenDAL before starting any runtimes.
-    let address = format!("127.0.0.1:{}", find_available_port()?);
+#[tokio::test]
+async fn memory_localfile_s3_test() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+
+    // This test has a dedicated process. Configure OpenDAL before starting other tasks.
     env::set_var("WORKER_IP", "127.0.0.1");
-    env::set_var("AWS_ENDPOINT_URL_S3", format!("http://{address}"));
+    env::set_var("AWS_ENDPOINT_URL_S3", &endpoint);
     env::set_var("AWS_ACCESS_KEY_ID", ACCESS_KEY);
     env::set_var("AWS_SECRET_ACCESS_KEY", SECRET_KEY);
     env::set_var("AWS_REGION", REGION);
@@ -49,41 +55,41 @@ fn memory_localfile_s3_test() -> Result<()> {
     env::set_var("AWS_EC2_METADATA_DISABLED", "true");
     env::remove_var("AWS_SESSION_TOKEN");
 
-    // Embedded RustFS needs a larger stack than the default test thread.
-    std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(Box::pin(with_rustfs(address)))
-        })?
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-}
-
-async fn with_rustfs(address: String) -> Result<()> {
-    let server = RustFSServerBuilder::new()
-        .address(address)
-        .access_key(ACCESS_KEY)
-        .secret_key(SECRET_KEY)
-        .region(REGION)
-        .build()
-        .await
-        .context("starting embedded RustFS")?;
     let s3 = aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::Config::builder()
             .behavior_version_latest()
-            .endpoint_url(server.endpoint())
+            .endpoint_url(endpoint)
             .credentials_provider(Credentials::new(ACCESS_KEY, SECRET_KEY, None, None, "test"))
             .region(Region::new(REGION))
             .force_path_style(true)
             .build(),
     );
-    let result = timeout(Duration::from_secs(45), write_read(&s3)).await;
-    drop(s3);
-    server.shutdown().await;
-    result.context("MEMORY_LOCALFILE_S3 round trip timed out")?
+    // Dropping the server future closes the listener and all active connections.
+    tokio::select! {
+        result = serve_s3(listener) => {
+            result.context("serving S3 requests")?;
+            bail!("S3 server stopped before the test finished")
+        }
+        result = timeout(Duration::from_secs(45), write_read(&s3)) => {
+            result.context("MEMORY_LOCALFILE_S3 round trip timed out")?
+        }
+    }
+}
+
+async fn serve_s3(listener: TcpListener) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let fs = FileSystem::new(root.path()).map_err(s3s::S3Error::from)?;
+    let mut builder = S3ServiceBuilder::new(fs);
+    builder.set_auth(SimpleAuth::from_single(ACCESS_KEY, SECRET_KEY));
+    let service = builder.build();
+    let http = HttpServer::new(TokioExecutor::new());
+    TcpListenerStream::new(listener)
+        .try_for_each_concurrent(None, |socket| {
+            http.serve_connection(TokioIo::new(socket), service.clone())
+                .map_err(std::io::Error::other)
+        })
+        .await?;
+    Ok(())
 }
 
 async fn start_cluster(local_path: String) -> Result<(Coordinator, Server)> {
@@ -232,7 +238,7 @@ async fn write_and_read(
                 .contents()
                 .iter()
                 .all(|o| o.key().is_some_and(|key| key.ends_with(".rfl"))),
-        "expected two spills in RustFS, got {:?}",
+        "expected two spills in S3, got {:?}",
         files.contents()
     );
 

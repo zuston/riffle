@@ -6,6 +6,11 @@ edition = "2021"
 [features]
 gcs = ["dep:opendal", "riffle-server/gcs"]
 s3 = ["dep:opendal", "riffle-server/s3"]
+s3-test = ["s3", "dep:s3s", "dep:s3s-fs", "dep:hyper-util", "dep:aws-sdk-s3"]
+
+[[test]]
+name = "s3_test"
+required-features = ["s3-test"]
 
 [dependencies]
 riffle-server = { workspace = true }
@@ -27,6 +32,12 @@ prost = { workspace = true }
 once_cell = { workspace = true }
 opendal = { workspace = true, optional = true }
 rand = { workspace = true }
+
+# Only the S3 integration test needs the embedded server and bucket administration.
+s3s = { version = "0.17", optional = true }
+s3s-fs = { version = "0.17", optional = true }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"], optional = true }
+aws-sdk-s3 = { version = "1.151", default-features = false, features = ["rt-tokio", "default-https-client"], optional = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

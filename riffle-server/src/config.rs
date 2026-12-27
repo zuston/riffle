@@ -513,7 +513,7 @@ pub struct Config {
     pub hdfs_store: Option<HdfsStoreConfig>,
     pub gcs_store: Option<GcsStoreConfig>,
     /// Configure AWS_REGION and credentials on both workers and clients.
-    /// Set AWS_ENDPOINT_URL_S3 for an S3-compatible service such as RustFS.
+    /// Set AWS_ENDPOINT_URL_S3 to use a custom S3-compatible endpoint.
     pub s3_store: Option<S3StoreConfig>,
 
     #[serde(default = "as_default_storage_type")]
