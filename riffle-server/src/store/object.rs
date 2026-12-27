@@ -29,7 +29,6 @@ use crate::store::spill::hierarchy_event_bus::MAX_CONCURRENCY;
 type ShuffleId = i32;
 type PartitionId = i32;
 
-/// Workers and readers use the same endpoint and credential discovery rules.
 pub fn object_operator(
     scheme: &str,
     bucket: &str,
@@ -38,7 +37,19 @@ pub fn object_operator(
 ) -> Result<Operator> {
     match scheme {
         #[cfg(feature = "gcs")]
-        "gs" => gcs_operator(bucket, prefix, io_timeout),
+        "gs" => {
+            let mut builder = services::Gcs::default().bucket(bucket).root(prefix);
+            if let Ok(host) = std::env::var("STORAGE_EMULATOR_HOST") {
+                builder = builder
+                    .endpoint(host.trim_end_matches('/'))
+                    .disable_config_load()
+                    .disable_vm_metadata()
+                    .allow_anonymous();
+            }
+            Ok(Operator::new(builder)?
+                .layer(TimeoutLayer::new().with_io_timeout(io_timeout))
+                .finish())
+        }
         #[cfg(feature = "s3")]
         "s3" => {
             // OpenDAL reads AWS_REGION, AWS_ENDPOINT_URL and credentials from the AWS config.
@@ -56,27 +67,12 @@ pub fn object_operator(
     }
 }
 
-#[cfg(feature = "gcs")]
-pub fn gcs_operator(bucket: &str, prefix: &str, io_timeout: Duration) -> Result<Operator> {
-    let mut builder = services::Gcs::default().bucket(bucket).root(prefix);
-    if let Ok(host) = std::env::var("STORAGE_EMULATOR_HOST") {
-        builder = builder
-            .endpoint(host.trim_end_matches('/'))
-            .disable_config_load()
-            .disable_vm_metadata()
-            .allow_anonymous();
-    }
-    Ok(Operator::new(builder)?
-        .layer(TimeoutLayer::new().with_io_timeout(io_timeout))
-        .finish())
-}
-
 pub struct ObjectStore {
     pub(super) backend: StorageType,
     operator: Operator,
     uri_prefix: String,
     worker_id: String,
-    next_object_id: AtomicU64,
+    next_id: AtomicU64,
     max_concurrency: usize,
     catalogs: DDashMap<ApplicationId, RemoteFileCatalog>,
 }
@@ -117,7 +113,7 @@ impl ObjectStore {
                 .get()
                 .expect("Missing shuffle server ID")
                 .clone(),
-            next_object_id: AtomicU64::new(0),
+            next_id: AtomicU64::new(0),
             max_concurrency: conf.max_concurrency.clamp(1, MAX_CONCURRENCY),
             catalogs: Default::default(),
         }
@@ -144,18 +140,12 @@ impl Store for ObjectStore {
         Ok(())
     }
 
-    fn register_app(&self, ctx: RegisterAppContext) -> Result<()> {
-        let app_id = ApplicationId::from(ctx.app_id.as_str());
-        self.catalogs.entry(app_id).or_default();
-        Ok(())
+    async fn check_health(&self) -> Result<bool> {
+        Ok(true)
     }
 
     async fn storage_type(&self) -> StorageType {
         self.backend
-    }
-
-    async fn check_health(&self) -> Result<bool> {
-        Ok(true)
     }
 
     async fn insert(&self, ctx: WritingViewContext) -> Result<(), WorkerError> {
@@ -166,7 +156,7 @@ impl Store for ObjectStore {
 
         let uid = &ctx.uid;
         let format = self.as_format(blocks, 0)?;
-        let object_id = self.next_object_id.fetch_add(1, Ordering::Relaxed);
+        let object_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let partition = uid.partition_id;
         let file = StoredObject {
             key: format!(
@@ -194,6 +184,19 @@ impl Store for ObjectStore {
         ctx.app_stats.inc_object(file.data_length as u64);
         catalog.publish(uid, file);
         Ok(())
+    }
+
+    async fn get_data(&self, _: ReadingViewContext) -> Result<ResponseData, WorkerError> {
+        Err(anyhow!("Object data is read directly from object storage").into())
+    }
+
+    async fn get_index(
+        &self,
+        _: ReadingIndexViewContext,
+    ) -> Result<ResponseDataIndex, WorkerError> {
+        // Without a local disk the local index probe reaches this store. There are no
+        // local blocks, so the reader can proceed to listRemoteFileSet.
+        Ok(ResponseDataIndex::Local(Default::default()))
     }
 
     async fn purge(&self, ctx: &PurgeDataContext) -> Result<()> {
@@ -226,17 +229,10 @@ impl Store for ObjectStore {
         result
     }
 
-    async fn get_index(
-        &self,
-        _: ReadingIndexViewContext,
-    ) -> Result<ResponseDataIndex, WorkerError> {
-        // Without a local disk the local index probe reaches this store. There are no
-        // local blocks, so the reader can proceed to listRemoteFileSet.
-        Ok(ResponseDataIndex::Local(Default::default()))
-    }
-
-    async fn get_data(&self, _: ReadingViewContext) -> Result<ResponseData, WorkerError> {
-        Err(anyhow!("Object data is read directly from object storage").into())
+    fn register_app(&self, ctx: RegisterAppContext) -> Result<()> {
+        let app_id = ApplicationId::from(ctx.app_id.as_str());
+        self.catalogs.entry(app_id).or_default();
+        Ok(())
     }
 
     async fn acquire_ticket(
