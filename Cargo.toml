@@ -9,7 +9,6 @@ clap = { version = "4.5.31", features = ["derive"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 url = "2.4.0"
-uuid = { version = "1", features = ["v4"] }
 async-trait = "0.1.68"
 tempfile = "3.7.0"
 futures = "0.3"

@@ -1,6 +1,7 @@
 //! One memory spill produces one immutable object: [block data][block index].
 //! Only published objects are visible to readers. No bucket listing is needed.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,6 @@ use futures::{stream, StreamExt};
 use log::error;
 use opendal::layers::TimeoutLayer;
 use opendal::{services, Buffer, Operator};
-use uuid::Uuid;
 
 use super::{Persistent, RequireBufferResponse, ResponseData, ResponseDataIndex, Store};
 use crate::app_manager::application_identifier::ApplicationId;
@@ -19,6 +19,7 @@ use crate::app_manager::request_context::{
     AcquireTicketContext, PurgeDataContext, ReadingIndexViewContext, ReadingViewContext,
     RegisterAppContext, ReleaseTicketContext, WritingViewContext,
 };
+use crate::app_manager::SHUFFLE_SERVER_ID;
 use crate::config::{GcsStoreConfig, StorageType};
 use crate::ddashmap::DDashMap;
 use crate::error::WorkerError;
@@ -31,6 +32,8 @@ type PartitionId = i32;
 pub struct ObjectStore {
     operator: Operator,
     uri_prefix: String,
+    worker_id: String,
+    next_object_id: AtomicU64,
     max_concurrency: usize,
     catalogs: DDashMap<ApplicationId, RemoteFileCatalog>,
 }
@@ -59,6 +62,11 @@ impl ObjectStore {
             // OpenDAL normalizes its root to "/" or "/prefix/".
             uri_prefix: format!("gs://{bucket}{}", operator.info().root()),
             operator,
+            worker_id: SHUFFLE_SERVER_ID
+                .get()
+                .expect("Missing shuffle server ID")
+                .clone(),
+            next_object_id: AtomicU64::new(0),
             max_concurrency: conf.max_concurrency.clamp(1, MAX_CONCURRENCY),
             catalogs: Default::default(),
         }
@@ -107,13 +115,12 @@ impl Store for ObjectStore {
 
         let uid = &ctx.uid;
         let format = self.as_format(blocks, 0)?;
+        let object_id = self.next_object_id.fetch_add(1, Ordering::Relaxed);
+        let partition = uid.partition_id;
         let file = StoredObject {
             key: format!(
-                "{}/{}/{}/{}.rfl",
-                uid.app_id,
-                uid.shuffle_id,
-                uid.partition_id,
-                Uuid::new_v4()
+                "{}/{}/{partition}-{partition}/{}_{object_id}.rfl",
+                uid.app_id, uid.shuffle_id, self.worker_id
             ),
             data_length: format.len,
             index_length: format.index.len(),
@@ -255,6 +262,7 @@ mod tests {
     use bytes::Bytes;
 
     fn memory_store(app_id: &ApplicationId, root: &str) -> Result<ObjectStore> {
+        SHUFFLE_SERVER_ID.get_or_init(|| "10.0.0.1-19999".to_owned());
         let mut store = ObjectStore::from(GcsStoreConfig {
             root: root.to_owned(),
             max_concurrency: 2,
@@ -300,8 +308,7 @@ mod tests {
         assert_eq!(files.len(), 1);
         let file = &files[0];
         let key = file.path.strip_prefix("gs://test-bucket/shuffle/").unwrap();
-        assert!(key.starts_with(&format!("{app_id}/1/2/")));
-        assert!(key.ends_with(".rfl"));
+        assert_eq!(key, format!("{app_id}/1/2-2/{}_0.rfl", store.worker_id));
         assert_eq!(file.data_length, 8);
         assert_eq!(file.index_length as usize, blocks.len() * INDEX_BLOCK_SIZE);
         assert_eq!(stats.snapshot().object_bytes, 8);
@@ -362,11 +369,15 @@ mod tests {
         }
         let files = store.list_remote_files(&uid).unwrap();
         assert_eq!(files.len(), 2);
-        assert_ne!(files[0].path, files[1].path);
-        let prefix = format!("gs://test-bucket/{app_id}/1/0/");
-        assert!(files.iter().all(|file| file.path.starts_with(&prefix)));
+        let prefix = format!("gs://test-bucket/{app_id}/1/0-0/{}", store.worker_id);
+        assert_eq!(files[0].path, format!("{prefix}_0.rfl"));
+        assert_eq!(files[1].path, format!("{prefix}_1.rfl"));
         let remaining = store.list_remote_files(&other).unwrap();
         assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining[0].path,
+            format!("gs://test-bucket/{app_id}/2/0-0/{}_2.rfl", store.worker_id)
+        );
 
         let reason = PurgeReason::SHUFFLE_LEVEL_EXPLICIT_UNREGISTER(app_id, uid.shuffle_id);
         store

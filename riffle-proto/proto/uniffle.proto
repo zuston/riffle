@@ -91,7 +91,7 @@ message GetLocalShuffleDataResponse {
 
 // One immutable object. Block offsets are relative to the start of this object.
 message RemoteFile {
-  string path = 1;       // Full GCS URI, e.g. gs://bucket/prefix/app/1/2/id.rfl.
+  string path = 1;       // Full GCS URI, e.g. gs://bucket/prefix/app/1/2-2/10.0.0.1-19999_0.rfl.
   int64 dataLength = 2;  // Also the start of the index.
   int64 indexLength = 3;
 }
