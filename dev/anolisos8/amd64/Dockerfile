@@ -2,10 +2,10 @@ FROM docker.io/openanolis/anolisos:8
 
 RUN yum install -y libzip unzip wget cmake openssl-devel llvm clang-devel clang krb5-workstation git gcc gcc-c++
 
-# install rust nightly toolchain
+# Install the pinned Rust toolchain used by Riffle.
 RUN curl https://sh.rustup.rs > /rustup-init
 RUN chmod +x /rustup-init
-RUN /rustup-init -y --default-toolchain nightly-2025-06-01-x86_64-unknown-linux-gnu
+RUN /rustup-init -y --default-toolchain 1.99.1-x86_64-unknown-linux-gnu
 
 # install java
 RUN yum install -y java-1.8.0-openjdk java-1.8.0-openjdk-devel

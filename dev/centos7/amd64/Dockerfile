@@ -23,8 +23,8 @@ RUN echo '. /opt/rh/devtoolset-11/enable' >> ~/.bashrc
 RUN yum install -y llvm-toolset-7
 RUN echo '. /opt/rh/llvm-toolset-7/enable' >> ~/.bashrc
 
-# install rust nightly toolchain
-RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain nightly-2025-06-01
+# Install the pinned Rust toolchain used by Riffle.
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain 1.99.1
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN rustc --version
 
