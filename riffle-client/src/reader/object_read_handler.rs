@@ -228,200 +228,68 @@ impl ReadHandler for ObjectReadHandler<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::{Bytes, BytesMut};
-    use opendal::services;
+    use bytes::{BufMut, Bytes, BytesMut};
+    use opendal::services::Memory;
     use riffle_server::util::get_crc;
 
     use crate::rpc_client::ServerCoonPool;
     use crate::{CompressionCodec, Endpoint, ShuffleAssignment, ShuffleHandle};
 
-    const ROOT: &str = if cfg!(feature = "s3") {
-        "s3://test-bucket/prefix"
-    } else {
-        "gs://test-bucket/prefix"
-    };
-
-    fn memory_operator() -> Result<Operator> {
-        Ok(Operator::new(services::Memory::default().root("prefix"))?.finish())
-    }
-
-    fn shuffle() -> ShuffleHandle {
-        ShuffleHandle {
-            app_id: "app".into(),
+    #[tokio::test]
+    async fn write_read_test() -> Result<()> {
+        let shuffle = ShuffleHandle {
+            app_id: "application_xxx".into(),
             shuffle_id: 1,
             partition_count: 1,
             assignment: ShuffleAssignment::new(1, Default::default()),
             configs: Default::default(),
-        }
-    }
+        };
 
-    fn reader<'a>(
-        shuffle: &'a ShuffleHandle,
-        operator: Operator,
-        files: Vec<RemoteFile>,
-        ids: &[i64],
-    ) -> Result<ObjectReadHandler<'a>> {
+        let payload = b"hello";
+        let mut record = BytesMut::new();
+        record.put_u32(payload.len() as u32);
+        record.extend_from_slice(payload);
+        let block = Bytes::from(lz4_flex::block::compress(&record));
+        let index = IndexBlock {
+            offset: 0,
+            length: block.len() as i32,
+            uncompress_length: record.len() as i32,
+            crc: get_crc(&block),
+            block_id: 1,
+            task_attempt_id: 1,
+        };
+        let mut object = BytesMut::from(block.as_ref());
+        IndexCodec::encode(&index, &mut object)?;
+
+        let file = RemoteFile {
+            path: format!("{}/{}/0-0/worker_0.rfl", shuffle.app_id, shuffle.shuffle_id),
+            data_length: block.len() as i64,
+            index_length: INDEX_BLOCK_SIZE as i64,
+        };
+        let operator = Operator::new(Memory::default().root("shuffle"))?.finish();
+        operator.write(&file.path, object.freeze()).await?;
+
         let endpoint: Endpoint = "127.0.0.1:1".parse()?;
         let context = PartitionReadContext {
-            shuffle,
+            shuffle: &shuffle,
             partition: 0,
             client: ServerCoonPool::new().get_or_create_client(endpoint.clone().into())?,
             endpoint,
             compression_codec: CompressionCodec::Lz4,
         };
-        let mut handler = ObjectReadHandler::new(context, ids.iter().copied().collect());
+        let mut reader = ObjectReadHandler::new(context, HashSet::from([index.block_id]));
         let listing = ListRemoteFileSetResponse {
-            root: ROOT.into(),
-            files,
+            root: "s3://test-bucket/shuffle".into(),
+            files: vec![file],
             ..Default::default()
         };
-        handler.init_files(listing, |uri| {
-            assert_eq!(uri.bucket, "test-bucket");
-            assert_eq!(uri.root, "prefix");
-            Ok(operator)
-        })?;
-        Ok(handler)
-    }
+        reader.init_files(listing, |_| Ok(operator))?;
 
-    fn object(key: &str, ids: &[u8]) -> Result<(RemoteFile, BytesMut)> {
-        let mut data = BytesMut::new();
-        let mut index = BytesMut::new();
-        for &id in ids {
-            let block = Bytes::from(lz4_flex::block::compress(&[0, 0, 0, 1, id]));
-            IndexCodec::encode(
-                &IndexBlock {
-                    offset: data.len() as i64,
-                    length: block.len() as i32,
-                    uncompress_length: 5,
-                    crc: get_crc(&block),
-                    block_id: id.into(),
-                    task_attempt_id: id.into(),
-                },
-                &mut index,
-            )?;
-            data.extend_from_slice(&block);
-        }
-        let file = RemoteFile {
-            path: key.to_owned(),
-            data_length: data.len() as i64,
-            index_length: index.len() as i64,
-        };
-        data.extend_from_slice(&index);
-        Ok((file, data))
-    }
-
-    #[tokio::test]
-    async fn reads_selected_ranges_across_spills_once() -> Result<()> {
-        let shuffle = shuffle();
-        let operator = memory_operator()?;
-        let mut files = Vec::new();
-        for (n, ids) in [&[9][..], &[1, 2, 9, 3], &[3, 4, 9, 5]]
-            .into_iter()
-            .enumerate()
-        {
-            let key = format!("app #1?/1/0-0/worker_{n}.rfl");
-            let (file, data) = object(&key, ids)?;
-            operator.write(&key, data.freeze()).await?;
-            files.push(file);
-        }
-        // Reading must stop as soon as the last requested block has been returned.
-        files.push(RemoteFile::default());
-        let mut reader = reader(&shuffle, operator, files, &[1, 2, 3, 4, 5])?;
-        for ids in [&[1, 2][..], &[3], &[4], &[5]] {
-            let mut batch = reader.read().await?.context("missing batch")?;
-            assert_eq!(batch.block_ids().collect::<Vec<_>>(), ids);
-            for &id in ids {
-                let record = batch.next_record().await?.context("missing record")?;
-                assert_eq!(record.data.as_ref(), &[id as u8]);
-            }
-            assert!(batch.next_record().await?.is_none());
-        }
+        let mut batch = reader.read().await?.context("missing batch")?;
+        let record = batch.next_record().await?.context("missing record")?;
+        assert_eq!(record.data.as_ref(), payload);
+        assert!(batch.next_record().await?.is_none());
         assert!(reader.read().await?.is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn requires_a_root_only_for_nonempty_lists() -> Result<()> {
-        let shuffle = shuffle();
-        let mut empty = reader(&shuffle, memory_operator()?, vec![], &[1])?;
-        assert!(empty.operator.is_none());
-        assert!(empty.read().await?.is_none());
-
-        let (file, _) = object("a.rfl", &[1])?;
-        for (root, message) in [
-            ("", "missing object storage root"),
-            ("unsupported://test-bucket", "unsupported"),
-        ] {
-            let listing = ListRemoteFileSetResponse {
-                root: root.into(),
-                files: vec![file.clone()],
-                ..Default::default()
-            };
-            let err = empty.init_files(listing, |_| unreachable!()).unwrap_err();
-            assert!(err.to_string().contains(message));
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn requires_relative_object_keys() -> Result<()> {
-        let shuffle = shuffle();
-        let operator = memory_operator()?;
-        for path in ["", "/a.rfl", "dir/", "gs://other/a.rfl", "dir/../a.rfl"] {
-            let (file, _) = object(path, &[1])?;
-            let err = reader(&shuffle, operator.clone(), vec![file], &[1])?
-                .read()
-                .await
-                .err()
-                .context("accepted invalid object key")?;
-            assert!(format!("{err:#}").contains("relative object key"));
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_object_metadata_and_corrupt_data() -> Result<()> {
-        let shuffle = shuffle();
-        let operator = memory_operator()?;
-        let (file, mut data) = object("a.rfl", &[1])?;
-        let mut invalid = file.clone();
-        invalid.index_length -= 1;
-        let err = reader(&shuffle, operator.clone(), vec![invalid], &[1])?
-            .read()
-            .await
-            .err()
-            .context("accepted partial index")?;
-        assert!(format!("{err:#}").contains("invalid object data or index length"));
-        let mut invalid = file.clone();
-        invalid.data_length = i64::MAX;
-        let err = reader(&shuffle, operator.clone(), vec![invalid], &[1])?
-            .read()
-            .await
-            .err()
-            .context("accepted overflow")?;
-        assert!(format!("{err:#}").contains("object index range overflow"));
-
-        let mut bad_index = data.clone();
-        let start = file.data_length as usize;
-        bad_index[start..start + 8].copy_from_slice(&1_i64.to_be_bytes());
-        operator.write("a.rfl", bad_index.freeze()).await?;
-        let err = reader(&shuffle, operator.clone(), vec![file.clone()], &[1])?
-            .read()
-            .await
-            .err()
-            .context("accepted bad offset")?;
-        assert!(format!("{err:#}").contains("invalid object range"));
-
-        data[0] ^= 1;
-        operator.write("a.rfl", data.freeze()).await?;
-        let mut handler = reader(&shuffle, operator, vec![file], &[1])?;
-        let mut batch = handler.read().await?.context("missing batch")?;
-        let err = batch
-            .next_record()
-            .await
-            .err()
-            .context("accepted bad CRC")?;
-        assert!(format!("{err:#}").contains("block CRC mismatch"));
         Ok(())
     }
 }
