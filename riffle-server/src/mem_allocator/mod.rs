@@ -20,6 +20,10 @@
 #[path = "jemalloc.rs"]
 mod imp;
 
+#[cfg(all(feature = "mimalloc", not(feature = "jemalloc")))]
+#[path = "mimalloc.rs"]
+mod imp;
+
 #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
 #[path = "system_std.rs"]
 mod imp;
