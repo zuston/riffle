@@ -1,16 +1,18 @@
 //! One memory spill produces one immutable object: [block data][block index].
 //! Only published objects are visible to readers. No bucket listing is needed.
 
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use futures::{stream, StreamExt};
 use log::error;
 use opendal::layers::TimeoutLayer;
 use opendal::{services, Buffer, Operator};
+use url::Url;
 
 use super::{Persistent, RequireBufferResponse, ResponseData, ResponseDataIndex, Store};
 use crate::app_manager::application_identifier::ApplicationId;
@@ -29,17 +31,58 @@ use crate::store::spill::hierarchy_event_bus::MAX_CONCURRENCY;
 type ShuffleId = i32;
 type PartitionId = i32;
 
-pub fn object_operator(
-    backend: StorageType,
-    bucket: &str,
-    prefix: &str,
-    io_timeout: Duration,
-) -> Result<Operator> {
+#[derive(Debug)]
+pub struct ObjectUri {
+    pub backend: StorageType,
+    pub bucket: String,
+    /// Raw OpenDAL key or root prefix, empty for a bucket-only URI.
+    pub path: String,
+}
+
+impl FromStr for ObjectUri {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let url = Url::parse(s).context("invalid object storage URI")?;
+        let backend = match url.scheme() {
+            "gs" | "gcs" => StorageType::GCS,
+            "s3" => StorageType::S3,
+            scheme => return Err(anyhow!("unsupported object storage scheme: {scheme}")),
+        };
+        let bucket = url.host_str().context("missing object storage bucket")?;
+        ensure!(
+            bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)),
+            "invalid object storage bucket"
+        );
+
+        // Workers append raw keys. Url::path() would normalize dot segments,
+        // encode spaces and treat '?' and '#' as URL delimiters.
+        let location = s
+            .split_once("://")
+            .context("missing object storage scheme")?
+            .1;
+        let (authority, path) = location.split_once('/').unwrap_or((location, ""));
+        ensure!(
+            authority == bucket,
+            "expected a bucket without credentials or port"
+        );
+        Ok(Self {
+            backend,
+            bucket: bucket.to_owned(),
+            path: path.to_owned(),
+        })
+    }
+}
+
+/// Use the URI's path as the OpenDAL root. An empty path selects the bucket root.
+pub fn create_operator(uri: &ObjectUri, io_timeout: Duration) -> Result<Operator> {
     let timeout = TimeoutLayer::new().with_io_timeout(io_timeout);
-    match backend {
+    match uri.backend {
         #[cfg(feature = "gcs")]
         StorageType::GCS => {
-            let mut builder = services::Gcs::default().bucket(bucket).root(prefix);
+            let mut builder = services::Gcs::default().bucket(&uri.bucket).root(&uri.path);
             if let Ok(host) = std::env::var("STORAGE_EMULATOR_HOST") {
                 builder = builder
                     .endpoint(host.trim_end_matches('/'))
@@ -52,12 +95,12 @@ pub fn object_operator(
         #[cfg(feature = "s3")]
         StorageType::S3 => {
             let builder = services::S3::default()
-                .bucket(bucket)
-                .root(prefix)
+                .bucket(&uri.bucket)
+                .root(&uri.path)
                 .endpoint(&std::env::var("AWS_ENDPOINT_URL_S3").unwrap_or_default());
             Ok(Operator::new(builder)?.layer(timeout).finish())
         }
-        _ => Err(anyhow!("Unsupported or disabled object store: {backend:?}")),
+        backend => Err(anyhow!("Unsupported or disabled object store: {backend:?}")),
     }
 }
 
@@ -73,29 +116,24 @@ pub struct ObjectStore {
 
 impl ObjectStore {
     pub fn from(conf: ObjectStoreConfig) -> Self {
-        Self::build(conf, object_operator)
+        Self::build(conf, create_operator)
     }
 
     fn build(
         conf: ObjectStoreConfig,
-        create: fn(StorageType, &str, &str, Duration) -> Result<Operator>,
+        create: fn(&ObjectUri, Duration) -> Result<Operator>,
     ) -> Self {
-        let (scheme, location) = conf
-            .root
-            .trim_end_matches('/')
-            .split_once("://")
-            .expect("Expected gs://bucket[/prefix] or s3://bucket[/prefix]");
-        let backend = scheme
-            .parse()
-            .unwrap_or_else(|_| panic!("Unsupported object storage scheme: {scheme}"));
-        let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
+        let root = conf.root.trim_end_matches('/');
+        let uri = root
+            .parse::<ObjectUri>()
+            .expect("Invalid object storage root");
         let timeout = Duration::from_secs(conf.io_timeout_sec);
-        let operator =
-            create(backend, bucket, prefix, timeout).expect("Failed to initialize object storage");
+        let operator = create(&uri, timeout).expect("Failed to initialize object storage");
+        let origin = root[..root.len() - uri.path.len()].trim_end_matches('/');
         Self {
             // OpenDAL normalizes its root to "/" or "/prefix/".
-            uri_prefix: format!("{scheme}://{bucket}{}", operator.info().root()),
-            backend,
+            uri_prefix: format!("{origin}{}", operator.info().root()),
+            backend: uri.backend,
             operator,
             worker_id: SHUFFLE_SERVER_ID
                 .get()
@@ -304,6 +342,40 @@ mod tests {
         "gs://test-bucket"
     };
 
+    #[test]
+    fn parses_bucket_roots_and_preserves_object_keys() -> Result<()> {
+        for (scheme, backend) in [
+            ("gs", StorageType::GCS),
+            ("GCS", StorageType::GCS),
+            ("s3", StorageType::S3),
+            ("S3", StorageType::S3),
+        ] {
+            let root = format!("{scheme}://my.bucket-1");
+            for suffix in ["", "/", "/shuffle/", "/a b/../数据/%2F?version#part.rfl"] {
+                let uri = format!("{root}{suffix}").parse::<ObjectUri>()?;
+                assert_eq!(uri.backend, backend);
+                assert_eq!(uri.bucket, "my.bucket-1");
+                assert_eq!(uri.path, suffix.strip_prefix('/').unwrap_or(suffix));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_object_uris() {
+        for uri in [
+            "missing-scheme/key",
+            "hdfs://bucket/key",
+            "gs:///key",
+            "s3://bucket!name/key",
+            "gs://user@bucket/key",
+            "s3://bucket:9000/key",
+            "gs://bucket?query/key",
+        ] {
+            assert!(uri.parse::<ObjectUri>().is_err(), "accepted {uri}");
+        }
+    }
+
     fn memory_store(app_id: &ApplicationId, root: &str) -> Result<ObjectStore> {
         SHUFFLE_SERVER_ID.get_or_init(|| "10.0.0.1-19999".to_owned());
         let conf = ObjectStoreConfig {
@@ -312,8 +384,8 @@ mod tests {
             io_timeout_sec: 120,
         };
         // Keep the URI parsing and OpenDAL root normalization independent of cloud credentials.
-        let store = ObjectStore::build(conf, |_, _, prefix, _| {
-            Ok(Operator::new(services::Memory::default().root(prefix))?.finish())
+        let store = ObjectStore::build(conf, |uri, _| {
+            Ok(Operator::new(services::Memory::default().root(&uri.path))?.finish())
         });
         store.register_app(RegisterAppContext {
             app_id: app_id.to_string(),

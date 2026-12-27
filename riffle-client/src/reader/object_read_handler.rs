@@ -8,9 +8,8 @@ use anyhow::{ensure, Context, Result};
 use opendal::layers::RetryLayer;
 use opendal::Operator;
 use riffle_proto::uniffle::{ListRemoteFileSetRequest, RemoteFile, StatusCode};
-use riffle_server::config::StorageType;
 use riffle_server::store::index_codec::{IndexBlock, IndexCodec, INDEX_BLOCK_SIZE};
-use riffle_server::store::object::object_operator;
+use riffle_server::store::object::{create_operator, ObjectUri};
 
 use super::buffer::ReadBatch;
 use super::read_handler::{PartitionReadContext, ReadHandler, READ_BATCH_BYTES};
@@ -21,12 +20,11 @@ pub(super) struct ObjectReadHandler<'a> {
     context: PartitionReadContext<'a>,
     block_ids: HashSet<i64>,
     files: Option<std::vec::IntoIter<RemoteFile>>,
-    operator: Option<(StorageType, String, Operator)>,
+    operator: Option<Operator>,
     current: Option<IndexedObject>,
 }
 
 struct IndexedObject {
-    operator: Operator,
     key: String,
     blocks: VecDeque<IndexBlock>,
 }
@@ -64,25 +62,37 @@ impl<'a> ObjectReadHandler<'a> {
         .await
     }
 
-    async fn open(&mut self, file: &RemoteFile) -> Result<IndexedObject> {
-        let (scheme, location) = file
-            .path
-            .split_once("://")
-            .context("missing object storage scheme")?;
-        let backend = scheme
-            .parse::<StorageType>()
-            .with_context(|| format!("unsupported object storage scheme: {scheme}"))?;
-        let (bucket, key) = location
-            .split_once('/')
-            .filter(|(bucket, key)| {
-                !bucket.is_empty()
-                    && bucket
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-                    && !key.is_empty()
-                    && !key.ends_with('/')
-            })
-            .context("expected gs://bucket/object or s3://bucket/object")?;
+    fn init_files(
+        &mut self,
+        mut files: Vec<RemoteFile>,
+        create: impl FnOnce(&ObjectUri) -> Result<Operator>,
+    ) -> Result<()> {
+        let Some((first, rest)) = files.split_first_mut() else {
+            self.files = Some(files.into_iter());
+            return Ok(());
+        };
+        let mut uri = first.path.parse::<ObjectUri>()?;
+        ensure!(!uri.path.is_empty(), "missing object key");
+        // A worker lists objects in one bucket. Keep only their OpenDAL keys.
+        let origin = &first.path[..first.path.len() - uri.path.len()];
+        for file in rest {
+            ensure!(
+                file.path.starts_with(origin),
+                "object storage scheme or bucket differs from the first file: {}",
+                file.path
+            );
+            file.path.drain(..origin.len());
+        }
+        // Keep the first key with its file and root the shared operator at the bucket.
+        first.path = std::mem::take(&mut uri.path);
+        self.operator = Some(create(&uri)?);
+        self.files = Some(files.into_iter());
+        Ok(())
+    }
+
+    async fn read_index(&mut self, file: &RemoteFile) -> Result<VecDeque<IndexBlock>> {
+        let key = file.path.as_str();
+        ensure!(!key.is_empty() && !key.ends_with('/'), "invalid object key");
         ensure!(
             file.data_length > 0
                 && file.index_length > 0
@@ -95,17 +105,7 @@ impl<'a> ObjectReadHandler<'a> {
             .checked_add(file.index_length)
             .context("object index range overflow")?;
 
-        let operator = match &self.operator {
-            Some((cached, name, operator)) if *cached == backend && name == bucket => {
-                operator.clone()
-            }
-            _ => {
-                let operator = object_operator(backend, bucket, "", Duration::from_secs(120))?
-                    .layer(RetryLayer::new().with_jitter());
-                self.operator = Some((backend, bucket.to_owned(), operator.clone()));
-                operator
-            }
-        };
+        let operator = self.operator.as_ref().context("missing object operator")?;
         let mut index = operator
             .read_with(key)
             .range(file.data_length as u64..end as u64)
@@ -143,16 +143,16 @@ impl<'a> ObjectReadHandler<'a> {
             offset == file.data_length,
             "object index does not cover data"
         );
-        Ok(IndexedObject {
-            operator,
-            key: key.to_owned(),
-            blocks,
-        })
+        Ok(blocks)
     }
 }
 
 impl IndexedObject {
-    async fn read(&mut self, context: &PartitionReadContext<'_>) -> Result<Option<ReadBatch>> {
+    async fn read(
+        &mut self,
+        context: &PartitionReadContext<'_>,
+        operator: &Operator,
+    ) -> Result<Option<ReadBatch>> {
         let Some(first) = self.blocks.front() else {
             return Ok(None);
         };
@@ -168,8 +168,7 @@ impl IndexedObject {
             end += length;
             count += 1;
         }
-        let mut data = self
-            .operator
+        let mut data = operator
             .read_with(&self.key)
             .range(start as u64..end as u64)
             .await
@@ -197,7 +196,8 @@ impl ReadHandler for ObjectReadHandler<'_> {
     async fn read(&mut self) -> Result<Option<ReadBatch>> {
         loop {
             if let Some(object) = &mut self.current {
-                if let Some(batch) = object.read(&self.context).await? {
+                let operator = self.operator.as_ref().context("missing object operator")?;
+                if let Some(batch) = object.read(&self.context, operator).await? {
                     return Ok(Some(batch));
                 }
                 self.current = None;
@@ -206,16 +206,23 @@ impl ReadHandler for ObjectReadHandler<'_> {
                 return Ok(None);
             }
             if self.files.is_none() {
-                self.files = Some(self.list_files().await?.into_iter());
+                let files = self.list_files().await?;
+                self.init_files(files, |uri| {
+                    let operator = create_operator(uri, Duration::from_secs(120))?;
+                    Ok(operator.layer(RetryLayer::new().with_jitter()))
+                })?;
             }
             let Some(file) = self.files.as_mut().unwrap().next() else {
                 return Ok(None);
             };
-            self.current = Some(
-                self.open(&file)
-                    .await
-                    .with_context(|| format!("failed to read index of {}", file.path))?,
-            );
+            let blocks = self
+                .read_index(&file)
+                .await
+                .with_context(|| format!("failed to read index of {}", file.path))?;
+            self.current = Some(IndexedObject {
+                key: file.path,
+                blocks,
+            });
         }
     }
 }
@@ -257,8 +264,11 @@ mod tests {
             compression_codec: CompressionCodec::Lz4,
         };
         let mut handler = ObjectReadHandler::new(context, ids.iter().copied().collect());
-        handler.files = Some(files.into_iter());
-        handler.operator = Some((SCHEME.parse()?, "test-bucket".into(), operator));
+        handler.init_files(files, |uri| {
+            assert_eq!(uri.bucket, "test-bucket");
+            assert!(uri.path.is_empty());
+            Ok(operator)
+        })?;
         Ok(handler)
     }
 
@@ -298,13 +308,16 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let key = format!("prefix/app/1/0-0/worker_{n}.rfl");
+            let key = format!("prefix/app #1?/1/0-0/worker_{n}.rfl");
             let (file, data) = object(&key, ids)?;
             operator.write(&key, data.freeze()).await?;
             files.push(file);
         }
         // Reading must stop as soon as the last requested block has been returned.
-        files.push(RemoteFile::default());
+        files.push(RemoteFile {
+            path: format!("{SCHEME}://test-bucket/unused.rfl"),
+            ..Default::default()
+        });
         let mut reader = reader(&shuffle, operator, files, &[1, 2, 3, 4, 5])?;
         for ids in [&[1, 2][..], &[3], &[4], &[5]] {
             let mut batch = reader.read().await?.context("missing batch")?;
@@ -320,50 +333,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validates_object_locations_when_listing_files() -> Result<()> {
+        let shuffle = shuffle();
+        let operator = Operator::new(services::Memory::default())?.finish();
+        let mut empty = reader(&shuffle, operator.clone(), vec![], &[1])?;
+        assert!(empty.operator.is_none());
+        assert!(empty.read().await?.is_none());
+
+        let (file, _) = object("a.rfl", &[1])?;
+        for (path, message) in [
+            ("unsupported://test-bucket/a.rfl", "unsupported"),
+            ("gs://test-bucket", "missing object key"),
+            ("s3://test-bucket/", "missing object key"),
+        ] {
+            let invalid = RemoteFile {
+                path: path.into(),
+                ..file.clone()
+            };
+            let err = reader(&shuffle, operator.clone(), vec![invalid], &[1])
+                .err()
+                .context("accepted invalid object URI")?;
+            assert!(err.to_string().contains(message));
+        }
+
+        let other_scheme = if SCHEME == "s3" { "gs" } else { "s3" };
+        for path in [
+            format!("{other_scheme}://test-bucket/a.rfl"),
+            format!("{SCHEME}://test-bucket-other/a.rfl"),
+        ] {
+            let other = RemoteFile {
+                path,
+                ..file.clone()
+            };
+            let err = reader(&shuffle, operator.clone(), vec![file.clone(), other], &[1])
+                .err()
+                .context("accepted a different object store")?;
+            assert!(err.to_string().contains("scheme or bucket"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn rejects_invalid_object_metadata_and_corrupt_data() -> Result<()> {
         let shuffle = shuffle();
         let operator = Operator::new(services::Memory::default())?.finish();
         let (file, mut data) = object("a.rfl", &[1])?;
-        let mut handler = reader(&shuffle, operator.clone(), vec![], &[1])?;
-        // A bucket with the same name on another scheme must not reuse the cached operator.
-        let mut other = file.clone();
-        other.path = "unsupported://test-bucket/a.rfl".into();
-        let err = handler
-            .open(&other)
-            .await
-            .err()
-            .context("accepted unknown scheme")?;
-        assert!(err.to_string().contains("unsupported"));
-
         let mut invalid = file.clone();
         invalid.index_length -= 1;
-        let err = handler
-            .open(&invalid)
+        let err = reader(&shuffle, operator.clone(), vec![invalid], &[1])?
+            .read()
             .await
             .err()
             .context("accepted partial index")?;
-        assert!(err
-            .to_string()
-            .contains("invalid object data or index length"));
-        invalid = file.clone();
+        assert!(format!("{err:#}").contains("invalid object data or index length"));
+        let mut invalid = file.clone();
         invalid.data_length = i64::MAX;
-        let err = handler
-            .open(&invalid)
+        let err = reader(&shuffle, operator.clone(), vec![invalid], &[1])?
+            .read()
             .await
             .err()
             .context("accepted overflow")?;
-        assert!(err.to_string().contains("object index range overflow"));
+        assert!(format!("{err:#}").contains("object index range overflow"));
 
         let mut bad_index = data.clone();
         let start = file.data_length as usize;
         bad_index[start..start + 8].copy_from_slice(&1_i64.to_be_bytes());
         operator.write("a.rfl", bad_index.freeze()).await?;
-        let err = handler
-            .open(&file)
+        let err = reader(&shuffle, operator.clone(), vec![file.clone()], &[1])?
+            .read()
             .await
             .err()
             .context("accepted bad offset")?;
-        assert!(err.to_string().contains("invalid object range"));
+        assert!(format!("{err:#}").contains("invalid object range"));
 
         data[0] ^= 1;
         operator.write("a.rfl", data.freeze()).await?;
