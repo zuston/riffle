@@ -338,7 +338,10 @@ impl LocalfileStoreConfig {
 pub struct RuntimeConfig {
     pub read_thread_num: usize,
     pub localfile_write_thread_num: usize,
-    pub hdfs_write_thread_num: usize,
+    /// Worker threads for HDFS, GCS, and S3 spills.
+    #[serde(alias = "hdfs_write_thread_num")]
+    pub remote_store_thread_num: usize,
+    /// Worker threads for the HTTP monitoring service.
     pub http_thread_num: usize,
     pub default_thread_num: usize,
     pub dispatch_thread_num: usize,
@@ -350,7 +353,7 @@ impl Default for RuntimeConfig {
         RuntimeConfig {
             read_thread_num: 100,
             localfile_write_thread_num: 100,
-            hdfs_write_thread_num: 20,
+            remote_store_thread_num: 20,
             http_thread_num: 2,
             default_thread_num: 10,
             dispatch_thread_num: 100,
@@ -1053,6 +1056,23 @@ mod test {
     }
 
     #[test]
+    fn remote_store_threads_accept_legacy_name_and_keep_http_independent() {
+        let legacy: RuntimeConfig =
+            toml::from_str("hdfs_write_thread_num = 7\nhttp_thread_num = 3").unwrap();
+        let current: RuntimeConfig =
+            toml::from_str("remote_store_thread_num = 7\nhttp_thread_num = 3").unwrap();
+        assert_eq!(legacy, current);
+        assert_eq!(current.remote_store_thread_num, 7);
+        assert_eq!(current.http_thread_num, 3);
+
+        let http_only: RuntimeConfig = toml::from_str("http_thread_num = 3").unwrap();
+        assert_eq!(http_only.remote_store_thread_num, 20);
+        let encoded = toml::to_string(&legacy).unwrap();
+        assert!(encoded.contains("remote_store_thread_num = 7"));
+        assert!(!encoded.contains("hdfs_write_thread_num"));
+    }
+
+    #[test]
     fn config_test() {
         let toml_str = r#"
         store_type = "MEMORY_LOCALFILE"
@@ -1089,7 +1109,7 @@ mod test {
         [runtime_config]
         read_thread_num = 512
         localfile_write_thread_num = 60
-        hdfs_write_thread_num = 40
+        remote_store_thread_num = 40
         http_thread_num = 2
         default_thread_num = 4
         dispatch_thread_num = 4

@@ -53,7 +53,7 @@ impl DiskAppendBenchAction {
         let runtime_manager = RuntimeManager::from(RuntimeConfig {
             read_thread_num: 512,
             localfile_write_thread_num: 512,
-            hdfs_write_thread_num: 1,
+            remote_store_thread_num: 1,
             http_thread_num: 4,
             default_thread_num: 4,
             dispatch_thread_num: 4,

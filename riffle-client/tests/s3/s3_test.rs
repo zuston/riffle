@@ -102,7 +102,7 @@ async fn start_cluster(local_path: String) -> Result<(Coordinator, Server)> {
     config.runtime_config = RuntimeConfig {
         read_thread_num: 1,
         localfile_write_thread_num: 1,
-        hdfs_write_thread_num: 1,
+        remote_store_thread_num: 1,
         http_thread_num: 1,
         default_thread_num: 1,
         dispatch_thread_num: 1,
