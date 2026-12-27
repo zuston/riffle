@@ -58,7 +58,7 @@ ENV PATH="${UNIFFLE_HOME}/bin:${PATH}"
 RUN mkdir -p ${UNIFFLE_HOME}/conf
 
 # Build the Uniffle Spark client from a pinned master commit.
-ARG UNIFFLE_GIT_COMMIT=b1ac32ffee1015ab45277821b4015f21eb5cddca
+ARG UNIFFLE_GIT_COMMIT=1a8a701d6e72db58ded620bb8b801c865a0916b9
 RUN mkdir -p ${SPARK_HOME}/jars /tmp/uniffle-repo && \
     git -C /tmp/uniffle-repo init && \
     git -C /tmp/uniffle-repo remote add origin https://github.com/apache/uniffle.git && \
