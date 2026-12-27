@@ -91,7 +91,7 @@ message GetLocalShuffleDataResponse {
 
 // One immutable object. Block offsets are relative to the start of this object.
 message RemoteFile {
-  string path = 1;       // Full gs:// or s3:// URI, including the bucket and object key.
+  string path = 1;       // Raw object key relative to ListRemoteFileSetResponse.root.
   int64 dataLength = 2;  // Also the start of the index.
   int64 indexLength = 3;
 }
@@ -106,6 +106,7 @@ message ListRemoteFileSetResponse {
   StatusCode status = 1;
   string retMsg = 2;
   repeated RemoteFile files = 3;
+  string root = 4;       // Shared gs://bucket[/prefix] or s3://bucket[/prefix] for this list.
 }
 
 message GetMemoryShuffleDataRequest {

@@ -1,7 +1,7 @@
 //! Run with `cargo test --manifest-path riffle-client/tests/s3/Cargo.toml --locked --test s3_test`.
 //! RustFS, the coordinator, the worker and the client share this test process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::time::Duration;
 
@@ -10,13 +10,16 @@ use aws_sdk_s3::config::{Credentials, Region};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use riffle_client::{
-    Endpoint, ManagerRpcService, ReadTaskInfo, ShuffleManagerServiceServer, ShuffleReader,
-    ShuffleWriter, WriteTaskInfo,
+    Endpoint, ManagerRpcService, ReadTaskInfo, ShuffleKey, ShuffleManager,
+    ShuffleManagerServiceServer, ShuffleReader, ShuffleWriter, WriteTaskInfo,
 };
 use riffle_coordinator::config::Config as CoordinatorConfig;
 use riffle_coordinator::coordinator::Coordinator;
 use riffle_server::app_manager::application_identifier::ApplicationId;
 use riffle_server::config::{Config, RuntimeConfig, S3StoreConfig, StorageType};
+use riffle_server::grpc::protobuf::uniffle::{
+    shuffle_server_client::ShuffleServerClient, ListRemoteFileSetRequest, StatusCode,
+};
 use riffle_server::server::Server;
 use rustfs::embedded::{find_available_port, RustFSServerBuilder};
 use tokio::net::TcpListener;
@@ -149,7 +152,7 @@ async fn round_trip(s3: &aws_sdk_s3::Client) -> Result<()> {
             .await
     });
 
-    let result = write_and_read(endpoint, &server, s3).await;
+    let result = write_and_read(endpoint, &manager, &server, s3).await;
     manager.close().await?;
     // App cleanup runs asynchronously after unregistration.
     let local_app_dir = local_dir.path().join(APP_ID);
@@ -173,6 +176,7 @@ async fn round_trip(s3: &aws_sdk_s3::Client) -> Result<()> {
 
 async fn write_and_read(
     endpoint: Endpoint,
+    manager: &ShuffleManager,
     server: &Server,
     s3: &aws_sdk_s3::Client,
 ) -> Result<()> {
@@ -230,6 +234,41 @@ async fn write_and_read(
                 .all(|o| o.key().is_some_and(|key| key.ends_with(".rfl"))),
         "expected two spills in RustFS, got {:?}",
         files.contents()
+    );
+
+    let shuffle_id = manager
+        .find_shuffle_id(ShuffleKey::JobIdAndStageId(1, 1))
+        .context("missing shuffle ID")?;
+    let mut worker =
+        ShuffleServerClient::connect(format!("http://127.0.0.1:{}", server.config().grpc_port))
+            .await?;
+    let listing = worker
+        .list_remote_file_set(ListRemoteFileSetRequest {
+            app_id: APP_ID.into(),
+            shuffle_id: shuffle_id as i32,
+            partition_id: 0,
+        })
+        .await?
+        .into_inner();
+    ensure!(
+        listing.status == StatusCode::Success as i32
+            && listing.root == format!("s3://{BUCKET}/shuffle")
+            && listing.files.len() == files.contents().len(),
+        "unexpected remote file listing: {listing:?}"
+    );
+    let relative_keys: HashSet<_> = files
+        .contents()
+        .iter()
+        .filter_map(|object| object.key()?.strip_prefix("shuffle/"))
+        .collect();
+    let listed_keys: HashSet<_> = listing
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    ensure!(
+        listed_keys == relative_keys,
+        "expected {relative_keys:?}, got {listed_keys:?}"
     );
 
     let reader = ShuffleReader::new(

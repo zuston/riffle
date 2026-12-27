@@ -485,12 +485,7 @@ impl ShuffleServer for DefaultShuffleServer {
         request: Request<ListRemoteFileSetRequest>,
     ) -> Result<Response<ListRemoteFileSetResponse>, Status> {
         #[cfg(any(feature = "gcs", feature = "s3"))]
-        if self
-            .app_manager_ref
-            .get_config()
-            .object_store_config()
-            .is_some()
-        {
+        if let Some((_, config)) = self.app_manager_ref.get_config().object_store_config() {
             let req = request.into_inner();
             let app_id = ApplicationId::from(&req.app_id);
             let uid = PartitionUId::new(&app_id, req.shuffle_id, req.partition_id);
@@ -498,20 +493,25 @@ impl ShuffleServer for DefaultShuffleServer {
                 Some(app) => app.list_remote_files(&uid),
                 None => Ok(None),
             };
-            let (status, ret_msg, files) = match result {
-                Ok(Some(files)) => (StatusCode::SUCCESS, String::new(), files),
-                Ok(None) => (
-                    StatusCode::NO_REGISTER,
-                    "Application is not registered on this worker".to_string(),
-                    vec![],
-                ),
-                Err(err) => (StatusCode::INTERNAL_ERROR, err.to_string(), vec![]),
+            let response = match result {
+                Ok(Some(files)) => ListRemoteFileSetResponse {
+                    status: StatusCode::SUCCESS.into(),
+                    root: config.root.clone(),
+                    files,
+                    ..Default::default()
+                },
+                Ok(None) => ListRemoteFileSetResponse {
+                    status: StatusCode::NO_REGISTER.into(),
+                    ret_msg: "Application is not registered on this worker".to_string(),
+                    ..Default::default()
+                },
+                Err(err) => ListRemoteFileSetResponse {
+                    status: StatusCode::INTERNAL_ERROR.into(),
+                    ret_msg: err.to_string(),
+                    ..Default::default()
+                },
             };
-            return Ok(Response::new(ListRemoteFileSetResponse {
-                status: status.into(),
-                ret_msg,
-                files,
-            }));
+            return Ok(Response::new(response));
         }
         Ok(Response::new(ListRemoteFileSetResponse {
             status: StatusCode::INVALID_STORAGE.into(),

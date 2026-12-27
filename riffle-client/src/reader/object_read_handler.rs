@@ -7,7 +7,9 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use opendal::layers::RetryLayer;
 use opendal::Operator;
-use riffle_proto::uniffle::{ListRemoteFileSetRequest, RemoteFile, StatusCode};
+use riffle_proto::uniffle::{
+    ListRemoteFileSetRequest, ListRemoteFileSetResponse, RemoteFile, StatusCode,
+};
 use riffle_server::store::index_codec::{IndexBlock, IndexCodec, INDEX_BLOCK_SIZE};
 use riffle_server::store::object::{create_operator, ObjectUri};
 
@@ -40,7 +42,7 @@ impl<'a> ObjectReadHandler<'a> {
         }
     }
 
-    async fn list_files(&self) -> Result<Vec<RemoteFile>> {
+    async fn list_files(&self) -> Result<ListRemoteFileSetResponse> {
         let message = ListRemoteFileSetRequest {
             app_id: self.context.shuffle.app_id.clone(),
             shuffle_id: self.context.shuffle.shuffle_id as i32,
@@ -53,10 +55,10 @@ impl<'a> ObjectReadHandler<'a> {
                 let response = call(client.list_remote_file_set(request(message))).await?;
                 if response.status == StatusCode::InvalidStorage as i32 {
                     // This worker has no object store. HybridReadHandler checks for missing blocks.
-                    return Ok(Vec::new());
+                    return Ok(ListRemoteFileSetResponse::default());
                 }
                 ensure_attempt_success("listRemoteFileSet", response.status, &response.ret_msg)?;
-                Ok(response.files)
+                Ok(response)
             }
         })
         .await
@@ -64,35 +66,31 @@ impl<'a> ObjectReadHandler<'a> {
 
     fn init_files(
         &mut self,
-        mut files: Vec<RemoteFile>,
+        listing: ListRemoteFileSetResponse,
         create: impl FnOnce(&ObjectUri) -> Result<Operator>,
     ) -> Result<()> {
-        let Some((first, rest)) = files.split_first_mut() else {
-            self.files = Some(files.into_iter());
-            return Ok(());
-        };
-        let mut uri = first.path.parse::<ObjectUri>()?;
-        ensure!(!uri.path.is_empty(), "missing object key");
-        // A worker lists objects in one bucket. Keep only their OpenDAL keys.
-        let origin = &first.path[..first.path.len() - uri.path.len()];
-        for file in rest {
+        if !listing.files.is_empty() {
             ensure!(
-                file.path.starts_with(origin),
-                "object storage scheme or bucket differs from the first file: {}",
-                file.path
+                !listing.root.is_empty(),
+                "missing object storage root in listRemoteFileSet"
             );
-            file.path.drain(..origin.len());
+            let uri = listing.root.parse::<ObjectUri>()?;
+            self.operator = Some(create(&uri)?);
         }
-        // Keep the first key with its file and root the shared operator at the bucket.
-        first.path = std::mem::take(&mut uri.path);
-        self.operator = Some(create(&uri)?);
-        self.files = Some(files.into_iter());
+        self.files = Some(listing.files.into_iter());
         Ok(())
     }
 
     async fn read_index(&mut self, file: &RemoteFile) -> Result<VecDeque<IndexBlock>> {
         let key = file.path.as_str();
-        ensure!(!key.is_empty() && !key.ends_with('/'), "invalid object key");
+        ensure!(
+            !key.is_empty()
+                && !key.starts_with('/')
+                && !key.ends_with('/')
+                && !key.contains("://")
+                && !key.split('/').any(|part| matches!(part, "." | "..")),
+            "expected a relative object key"
+        );
         ensure!(
             file.data_length > 0
                 && file.index_length > 0
@@ -206,8 +204,8 @@ impl ReadHandler for ObjectReadHandler<'_> {
                 return Ok(None);
             }
             if self.files.is_none() {
-                let files = self.list_files().await?;
-                self.init_files(files, |uri| {
+                let listing = self.list_files().await?;
+                self.init_files(listing, |uri| {
                     let operator = create_operator(uri, Duration::from_secs(120))?;
                     Ok(operator.layer(RetryLayer::new().with_jitter()))
                 })?;
@@ -237,7 +235,15 @@ mod tests {
     use crate::rpc_client::ServerCoonPool;
     use crate::{CompressionCodec, Endpoint, ShuffleAssignment, ShuffleHandle};
 
-    const SCHEME: &str = if cfg!(feature = "s3") { "s3" } else { "gs" };
+    const ROOT: &str = if cfg!(feature = "s3") {
+        "s3://test-bucket/prefix"
+    } else {
+        "gs://test-bucket/prefix"
+    };
+
+    fn memory_operator() -> Result<Operator> {
+        Ok(Operator::new(services::Memory::default().root("prefix"))?.finish())
+    }
 
     fn shuffle() -> ShuffleHandle {
         ShuffleHandle {
@@ -264,9 +270,14 @@ mod tests {
             compression_codec: CompressionCodec::Lz4,
         };
         let mut handler = ObjectReadHandler::new(context, ids.iter().copied().collect());
-        handler.init_files(files, |uri| {
+        let listing = ListRemoteFileSetResponse {
+            root: ROOT.into(),
+            files,
+            ..Default::default()
+        };
+        handler.init_files(listing, |uri| {
             assert_eq!(uri.bucket, "test-bucket");
-            assert!(uri.path.is_empty());
+            assert_eq!(uri.root, "prefix");
             Ok(operator)
         })?;
         Ok(handler)
@@ -291,7 +302,7 @@ mod tests {
             data.extend_from_slice(&block);
         }
         let file = RemoteFile {
-            path: format!("{SCHEME}://test-bucket/{key}"),
+            path: key.to_owned(),
             data_length: data.len() as i64,
             index_length: index.len() as i64,
         };
@@ -302,22 +313,19 @@ mod tests {
     #[tokio::test]
     async fn reads_selected_ranges_across_spills_once() -> Result<()> {
         let shuffle = shuffle();
-        let operator = Operator::new(services::Memory::default())?.finish();
+        let operator = memory_operator()?;
         let mut files = Vec::new();
         for (n, ids) in [&[9][..], &[1, 2, 9, 3], &[3, 4, 9, 5]]
             .into_iter()
             .enumerate()
         {
-            let key = format!("prefix/app #1?/1/0-0/worker_{n}.rfl");
+            let key = format!("app #1?/1/0-0/worker_{n}.rfl");
             let (file, data) = object(&key, ids)?;
             operator.write(&key, data.freeze()).await?;
             files.push(file);
         }
         // Reading must stop as soon as the last requested block has been returned.
-        files.push(RemoteFile {
-            path: format!("{SCHEME}://test-bucket/unused.rfl"),
-            ..Default::default()
-        });
+        files.push(RemoteFile::default());
         let mut reader = reader(&shuffle, operator, files, &[1, 2, 3, 4, 5])?;
         for ids in [&[1, 2][..], &[3], &[4], &[5]] {
             let mut batch = reader.read().await?.context("missing batch")?;
@@ -333,42 +341,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validates_object_locations_when_listing_files() -> Result<()> {
+    async fn requires_a_root_only_for_nonempty_lists() -> Result<()> {
         let shuffle = shuffle();
-        let operator = Operator::new(services::Memory::default())?.finish();
-        let mut empty = reader(&shuffle, operator.clone(), vec![], &[1])?;
+        let mut empty = reader(&shuffle, memory_operator()?, vec![], &[1])?;
         assert!(empty.operator.is_none());
         assert!(empty.read().await?.is_none());
 
         let (file, _) = object("a.rfl", &[1])?;
-        for (path, message) in [
-            ("unsupported://test-bucket/a.rfl", "unsupported"),
-            ("gs://test-bucket", "missing object key"),
-            ("s3://test-bucket/", "missing object key"),
+        for (root, message) in [
+            ("", "missing object storage root"),
+            ("unsupported://test-bucket", "unsupported"),
         ] {
-            let invalid = RemoteFile {
-                path: path.into(),
-                ..file.clone()
+            let listing = ListRemoteFileSetResponse {
+                root: root.into(),
+                files: vec![file.clone()],
+                ..Default::default()
             };
-            let err = reader(&shuffle, operator.clone(), vec![invalid], &[1])
-                .err()
-                .context("accepted invalid object URI")?;
+            let err = empty.init_files(listing, |_| unreachable!()).unwrap_err();
             assert!(err.to_string().contains(message));
         }
+        Ok(())
+    }
 
-        let other_scheme = if SCHEME == "s3" { "gs" } else { "s3" };
-        for path in [
-            format!("{other_scheme}://test-bucket/a.rfl"),
-            format!("{SCHEME}://test-bucket-other/a.rfl"),
-        ] {
-            let other = RemoteFile {
-                path,
-                ..file.clone()
-            };
-            let err = reader(&shuffle, operator.clone(), vec![file.clone(), other], &[1])
+    #[tokio::test]
+    async fn requires_relative_object_keys() -> Result<()> {
+        let shuffle = shuffle();
+        let operator = memory_operator()?;
+        for path in ["", "/a.rfl", "dir/", "gs://other/a.rfl", "dir/../a.rfl"] {
+            let (file, _) = object(path, &[1])?;
+            let err = reader(&shuffle, operator.clone(), vec![file], &[1])?
+                .read()
+                .await
                 .err()
-                .context("accepted a different object store")?;
-            assert!(err.to_string().contains("scheme or bucket"));
+                .context("accepted invalid object key")?;
+            assert!(format!("{err:#}").contains("relative object key"));
         }
         Ok(())
     }
@@ -376,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_invalid_object_metadata_and_corrupt_data() -> Result<()> {
         let shuffle = shuffle();
-        let operator = Operator::new(services::Memory::default())?.finish();
+        let operator = memory_operator()?;
         let (file, mut data) = object("a.rfl", &[1])?;
         let mut invalid = file.clone();
         invalid.index_length -= 1;

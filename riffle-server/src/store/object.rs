@@ -35,8 +35,7 @@ type PartitionId = i32;
 pub struct ObjectUri {
     pub backend: StorageType,
     pub bucket: String,
-    /// Raw OpenDAL key or root prefix, empty for a bucket-only URI.
-    pub path: String,
+    pub root: String,
 }
 
 impl FromStr for ObjectUri {
@@ -57,12 +56,11 @@ impl FromStr for ObjectUri {
             "invalid object storage bucket"
         );
 
-        // Workers append raw keys. Url::path() would normalize dot segments,
+        // Preserve the configured prefix. Url::path() would normalize dot segments,
         // encode spaces and treat '?' and '#' as URL delimiters.
-        let location = s
+        let (_, location) = s
             .split_once("://")
-            .context("missing object storage scheme")?
-            .1;
+            .context("missing object storage scheme")?;
         let (authority, path) = location.split_once('/').unwrap_or((location, ""));
         ensure!(
             authority == bucket,
@@ -71,7 +69,7 @@ impl FromStr for ObjectUri {
         Ok(Self {
             backend,
             bucket: bucket.to_owned(),
-            path: path.to_owned(),
+            root: path.to_owned(),
         })
     }
 }
@@ -82,7 +80,7 @@ pub fn create_operator(uri: &ObjectUri, io_timeout: Duration) -> Result<Operator
     match uri.backend {
         #[cfg(feature = "gcs")]
         StorageType::GCS => {
-            let mut builder = services::Gcs::default().bucket(&uri.bucket).root(&uri.path);
+            let mut builder = services::Gcs::default().bucket(&uri.bucket).root(&uri.root);
             if let Ok(host) = std::env::var("STORAGE_EMULATOR_HOST") {
                 builder = builder
                     .endpoint(host.trim_end_matches('/'))
@@ -96,7 +94,7 @@ pub fn create_operator(uri: &ObjectUri, io_timeout: Duration) -> Result<Operator
         StorageType::S3 => {
             let builder = services::S3::default()
                 .bucket(&uri.bucket)
-                .root(&uri.path)
+                .root(&uri.root)
                 .endpoint(&std::env::var("AWS_ENDPOINT_URL_S3").unwrap_or_default());
             Ok(Operator::new(builder)?.layer(timeout).finish())
         }
@@ -107,7 +105,6 @@ pub fn create_operator(uri: &ObjectUri, io_timeout: Duration) -> Result<Operator
 pub struct ObjectStore {
     pub(super) backend: StorageType,
     operator: Operator,
-    uri_prefix: String,
     worker_id: String,
     next_id: AtomicU64,
     max_concurrency: usize,
@@ -123,16 +120,13 @@ impl ObjectStore {
         conf: ObjectStoreConfig,
         create: fn(&ObjectUri, Duration) -> Result<Operator>,
     ) -> Self {
-        let root = conf.root.trim_end_matches('/');
-        let uri = root
+        let uri = conf
+            .root
             .parse::<ObjectUri>()
             .expect("Invalid object storage root");
         let timeout = Duration::from_secs(conf.io_timeout_sec);
         let operator = create(&uri, timeout).expect("Failed to initialize object storage");
-        let origin = root[..root.len() - uri.path.len()].trim_end_matches('/');
         Self {
-            // OpenDAL normalizes its root to "/" or "/prefix/".
-            uri_prefix: format!("{origin}{}", operator.info().root()),
             backend: uri.backend,
             operator,
             worker_id: SHUFFLE_SERVER_ID
@@ -147,7 +141,7 @@ impl ObjectStore {
 
     pub(super) fn list_remote_files(&self, uid: &PartitionUId) -> Option<Vec<RemoteFile>> {
         let catalog = self.catalogs.get(&uid.app_id)?;
-        Some(catalog.list_files(uid, &self.uri_prefix))
+        Some(catalog.list_files(uid))
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -184,25 +178,25 @@ impl Store for ObjectStore {
         let format = self.as_format(blocks, 0)?;
         let object_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let partition = uid.partition_id;
-        let file = StoredObject {
-            key: format!(
+        let file = RemoteFile {
+            path: format!(
                 "{}/{}/{partition}-{partition}/{}_{object_id}.rfl",
                 uid.app_id, uid.shuffle_id, self.worker_id
             ),
-            data_length: format.len,
-            index_length: format.index.len(),
+            data_length: format.len as i64,
+            index_length: format.index.len() as i64,
         };
         // OpenDAL accepts a chain of Bytes, so the spill needs no contiguous
         // copy of the partition and no intermediate file.
         let mut chunks = format.data.always_bytes();
         chunks.push(format.index.freeze());
         self.operator
-            .write(&file.key, Buffer::from(chunks))
+            .write(&file.path, Buffer::from(chunks))
             .await
-            .with_context(|| format!("Failed to upload {}", file.key))?;
+            .with_context(|| format!("Failed to upload {}", file.path))?;
 
         let Some(catalog) = self.catalogs.get(&uid.app_id) else {
-            if let Err(err) = self.delete(&file.key).await {
+            if let Err(err) = self.delete(&file.path).await {
                 error!("{err:#}");
             }
             return Err(WorkerError::APP_HAS_BEEN_PURGED);
@@ -242,7 +236,7 @@ impl Store for ObjectStore {
         };
         let mut deletes = stream::iter(partitions.into_iter().flatten())
             .map(|file| async move {
-                self.delete(&file.key).await?;
+                self.delete(&file.path).await?;
                 ctx.app_stats.dec_object(file.data_length as u64);
                 Ok(())
             })
@@ -273,40 +267,27 @@ impl Store for ObjectStore {
     }
 }
 
-struct StoredObject {
-    key: String,
-    data_length: usize,
-    index_length: usize,
-}
-
 #[derive(Default)]
 struct RemoteFileCatalog {
-    files: DDashMap<(ShuffleId, PartitionId), Vec<StoredObject>>,
+    files: DDashMap<(ShuffleId, PartitionId), Vec<RemoteFile>>,
 }
 
 impl RemoteFileCatalog {
-    fn publish(&self, uid: &PartitionUId, file: StoredObject) {
+    fn publish(&self, uid: &PartitionUId, file: RemoteFile) {
         self.files
             .entry((uid.shuffle_id, uid.partition_id))
             .or_default()
             .push(file);
     }
 
-    fn list_files(&self, uid: &PartitionUId, uri_prefix: &str) -> Vec<RemoteFile> {
-        let Some(files) = self.files.get(&(uid.shuffle_id, uid.partition_id)) else {
-            return vec![];
-        };
-        files
-            .iter()
-            .map(|file| RemoteFile {
-                path: format!("{uri_prefix}{}", file.key),
-                data_length: file.data_length as i64,
-                index_length: file.index_length as i64,
-            })
-            .collect()
+    fn list_files(&self, uid: &PartitionUId) -> Vec<RemoteFile> {
+        self.files
+            .get(&(uid.shuffle_id, uid.partition_id))
+            .map(|files| files.clone())
+            .unwrap_or_default()
     }
 
-    fn remove_shuffle(&self, shuffle_id: ShuffleId) -> Vec<Vec<StoredObject>> {
+    fn remove_shuffle(&self, shuffle_id: ShuffleId) -> Vec<Vec<RemoteFile>> {
         let mut partitions = Vec::new();
         self.files.retain(|(id, _), files| {
             if *id != shuffle_id {
@@ -318,7 +299,7 @@ impl RemoteFileCatalog {
         partitions
     }
 
-    fn into_partitions(self) -> Vec<Vec<StoredObject>> {
+    fn into_partitions(self) -> Vec<Vec<RemoteFile>> {
         self.files
             .into_inner()
             .into_iter()
@@ -343,9 +324,10 @@ mod tests {
     };
 
     #[test]
-    fn parses_bucket_roots_and_preserves_object_keys() -> Result<()> {
+    fn parses_bucket_roots_and_preserves_prefixes() -> Result<()> {
         for (scheme, backend) in [
             ("gs", StorageType::GCS),
+            ("gcs", StorageType::GCS),
             ("GCS", StorageType::GCS),
             ("s3", StorageType::S3),
             ("S3", StorageType::S3),
@@ -355,7 +337,7 @@ mod tests {
                 let uri = format!("{root}{suffix}").parse::<ObjectUri>()?;
                 assert_eq!(uri.backend, backend);
                 assert_eq!(uri.bucket, "my.bucket-1");
-                assert_eq!(uri.path, suffix.strip_prefix('/').unwrap_or(suffix));
+                assert_eq!(uri.root, suffix.strip_prefix('/').unwrap_or(suffix));
             }
         }
         Ok(())
@@ -385,7 +367,7 @@ mod tests {
         };
         // Keep the URI parsing and OpenDAL root normalization independent of cloud credentials.
         let store = ObjectStore::build(conf, |uri, _| {
-            Ok(Operator::new(services::Memory::default().root(&uri.path))?.finish())
+            Ok(Operator::new(services::Memory::default().root(&uri.root))?.finish())
         });
         store.register_app(RegisterAppContext {
             app_id: app_id.to_string(),
@@ -431,7 +413,7 @@ mod tests {
         let files = store.list_remote_files(&uid).unwrap();
         assert_eq!(files.len(), 1);
         let file = &files[0];
-        let key = file.path.strip_prefix(&root).unwrap();
+        let key = file.path.as_str();
         assert_eq!(key, format!("{app_id}/1/2-2/{}_0.rfl", store.worker_id));
         assert_eq!(file.data_length, 8);
         assert_eq!(file.index_length as usize, blocks.len() * INDEX_BLOCK_SIZE);
@@ -501,14 +483,14 @@ mod tests {
         }
         let files = store.list_remote_files(&uid).unwrap();
         assert_eq!(files.len(), 2);
-        let prefix = format!("{ROOT}/{app_id}/1/0-0/{}", store.worker_id);
+        let prefix = format!("{app_id}/1/0-0/{}", store.worker_id);
         assert_eq!(files[0].path, format!("{prefix}_0.rfl"));
         assert_eq!(files[1].path, format!("{prefix}_1.rfl"));
         let remaining = store.list_remote_files(&other).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(
             remaining[0].path,
-            format!("{ROOT}/{app_id}/2/0-0/{}_2.rfl", store.worker_id)
+            format!("{app_id}/2/0-0/{}_2.rfl", store.worker_id)
         );
 
         let reason = PurgeReason::SHUFFLE_LEVEL_EXPLICIT_UNREGISTER(app_id, uid.shuffle_id);
@@ -516,14 +498,11 @@ mod tests {
             .purge(&PurgeDataContext::new(&reason, stats.clone()))
             .await?;
         assert!(store.list_remote_files(&uid).unwrap().is_empty());
-        let root = format!("{ROOT}/");
         for file in files {
-            let key = file.path.strip_prefix(&root).unwrap();
-            assert!(!store.operator.exists(key).await?);
+            assert!(!store.operator.exists(&file.path).await?);
         }
         assert_eq!(store.list_remote_files(&other).unwrap(), remaining);
-        let key = remaining[0].path.strip_prefix(&root).unwrap();
-        assert!(store.operator.exists(key).await?);
+        assert!(store.operator.exists(&remaining[0].path).await?);
         assert_eq!(stats.snapshot().object_bytes, 4);
         Ok(())
     }
