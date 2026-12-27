@@ -48,7 +48,7 @@ use tokio::sync::Semaphore;
 //                                         |                              |
 //                                         +------------------------------+
 
-const MAX_CONCURRENCY: usize = 1000000;
+pub(in crate::store) const MAX_CONCURRENCY: usize = 1000000;
 
 fn localfile_spill_task_concurrency(config: &Config) -> usize {
     config.localfile_store.as_ref().map_or(1, |localfile| {
@@ -75,18 +75,6 @@ impl HierarchyEventBus<SpillMessage> {
         // independently by each local disk.
         let localfile_concurrency =
             StaticConfRef::new(localfile_spill_task_concurrency(config)).into();
-        let hdfs_concurrency = match config.hybrid_store.memory_spill_to_hdfs_concurrency {
-            Some(_) => reconf_manager
-                .register("hybrid_store.memory_spill_to_hdfs_concurrency")
-                .unwrap(),
-            _ => StaticConfRef::new(
-                runtime_manager
-                    .hdfs_write_runtime
-                    .max_blocking_threads_num(),
-            )
-            .into(),
-        };
-
         // parent is just as a dispatcher, there is no need to do any concurrency limitation
         let parent: EventBus<SpillMessage> = EventBus::new(
             &runtime_manager.dispatch_runtime,
@@ -112,16 +100,39 @@ impl HierarchyEventBus<SpillMessage> {
             queue,
         );
 
-        // init the hdfs flushing event bus
-        let child_hdfs: EventBus<SpillMessage> = EventBus::new(
+        // HDFS and object storage share the remote I/O runtime.
+        let object = config.object_store_config();
+        let (remote_type, name, concurrency) = if let Some((backend, conf)) = object {
+            let limit = conf.max_concurrency.clamp(1, MAX_CONCURRENCY);
+            let name = if backend == StorageType::GCS {
+                "Hierarchy-Child-gcs"
+            } else {
+                "Hierarchy-Child-s3"
+            };
+            (backend, name, StaticConfRef::new(limit).into())
+        } else {
+            let hdfs_concurrency = match config.hybrid_store.memory_spill_to_hdfs_concurrency {
+                Some(_) => reconf_manager
+                    .register("hybrid_store.memory_spill_to_hdfs_concurrency")
+                    .unwrap(),
+                _ => StaticConfRef::new(
+                    runtime_manager
+                        .hdfs_write_runtime
+                        .max_blocking_threads_num(),
+                )
+                .into(),
+            };
+            (HDFS, "Hierarchy-Child-hdfs", hdfs_concurrency)
+        };
+        let child_remote = EventBus::new(
             &runtime_manager.hdfs_write_runtime,
-            "Hierarchy-Child-hdfs".to_string(),
-            hdfs_concurrency,
+            name.to_string(),
+            concurrency,
         );
 
         let children = DDashMap::with_capacity(2);
         children.insert(LOCALFILE, child_localfile);
-        children.insert(HDFS, child_hdfs);
+        children.insert(remote_type, child_remote);
 
         Self { parent, children }
     }
@@ -239,7 +250,7 @@ mod tests {
         let runtime_manager = RuntimeManager::from(RuntimeConfig {
             read_thread_num: 1,
             localfile_write_thread_num: 1,
-            hdfs_write_thread_num: 1,
+            remote_store_thread_num: 1,
             http_thread_num: 1,
             default_thread_num: 1,
             dispatch_thread_num: 1,

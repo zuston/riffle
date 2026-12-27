@@ -35,11 +35,12 @@ use crate::grpc::protobuf::uniffle::{
     GetLocalShuffleDataResponse, GetLocalShuffleIndexRequest, GetLocalShuffleIndexResponse,
     GetMemoryShuffleDataRequest, GetMemoryShuffleDataResponse, GetShuffleResultForMultiPartRequest,
     GetShuffleResultForMultiPartResponse, GetShuffleResultRequest, GetShuffleResultResponse,
-    ReportShuffleResultRequest, ReportShuffleResultResponse, RequireBufferRequest,
-    RequireBufferResponse, SendShuffleDataRequest, SendShuffleDataResponse, ShuffleCommitRequest,
-    ShuffleCommitResponse, ShuffleData, ShuffleRegisterRequest, ShuffleRegisterResponse,
-    ShuffleUnregisterByAppIdRequest, ShuffleUnregisterByAppIdResponse, ShuffleUnregisterRequest,
-    ShuffleUnregisterResponse, TaskAttemptIdToRecords,
+    ListRemoteFileSetRequest, ListRemoteFileSetResponse, ReportShuffleResultRequest,
+    ReportShuffleResultResponse, RequireBufferRequest, RequireBufferResponse,
+    SendShuffleDataRequest, SendShuffleDataResponse, ShuffleCommitRequest, ShuffleCommitResponse,
+    ShuffleData, ShuffleRegisterRequest, ShuffleRegisterResponse, ShuffleUnregisterByAppIdRequest,
+    ShuffleUnregisterByAppIdResponse, ShuffleUnregisterRequest, ShuffleUnregisterResponse,
+    TaskAttemptIdToRecords,
 };
 use crate::id_layout::to_layout;
 use crate::metric::{
@@ -479,6 +480,46 @@ impl ShuffleServer for DefaultShuffleServer {
         }))
     }
 
+    async fn list_remote_file_set(
+        &self,
+        request: Request<ListRemoteFileSetRequest>,
+    ) -> Result<Response<ListRemoteFileSetResponse>, Status> {
+        #[cfg(any(feature = "gcs", feature = "s3"))]
+        if let Some((_, config)) = self.app_manager_ref.get_config().object_store_config() {
+            let req = request.into_inner();
+            let app_id = ApplicationId::from(&req.app_id);
+            let uid = PartitionUId::new(&app_id, req.shuffle_id, req.partition_id);
+            let result = match self.app_manager_ref.get_app(&app_id) {
+                Some(app) => app.list_remote_files(&uid),
+                None => Ok(None),
+            };
+            let response = match result {
+                Ok(Some(files)) => ListRemoteFileSetResponse {
+                    status: StatusCode::SUCCESS.into(),
+                    root: config.root.clone(),
+                    files,
+                    ..Default::default()
+                },
+                Ok(None) => ListRemoteFileSetResponse {
+                    status: StatusCode::NO_REGISTER.into(),
+                    ret_msg: "Application is not registered on this worker".to_string(),
+                    ..Default::default()
+                },
+                Err(err) => ListRemoteFileSetResponse {
+                    status: StatusCode::INTERNAL_ERROR.into(),
+                    ret_msg: err.to_string(),
+                    ..Default::default()
+                },
+            };
+            return Ok(Response::new(response));
+        }
+        Ok(Response::new(ListRemoteFileSetResponse {
+            status: StatusCode::INVALID_STORAGE.into(),
+            ret_msg: "Object storage is disabled".to_string(),
+            ..Default::default()
+        }))
+    }
+
     async fn get_local_shuffle_index(
         &self,
         request: Request<GetLocalShuffleIndexRequest>,
@@ -828,8 +869,7 @@ impl ShuffleServer for DefaultShuffleServer {
             return Ok(Response::new(GetShuffleResultForMultiPartResponse {
                 status: StatusCode::NO_REGISTER.into(),
                 ret_msg: "No such app in this shuffle server".to_string(),
-                serialized_bitmap: Default::default(),
-                partition_stats: vec![],
+                ..Default::default()
             }));
         }
         let app = app.unwrap();
@@ -854,8 +894,7 @@ impl ShuffleServer for DefaultShuffleServer {
                 Ok(Response::new(GetShuffleResultForMultiPartResponse {
                     status: StatusCode::INTERNAL_ERROR.into(),
                     ret_msg: format!("{:?}", &e),
-                    serialized_bitmap: Default::default(),
-                    partition_stats: vec![],
+                    ..Default::default()
                 }))
             }
             Ok(shuffle_result) => Ok(Response::new(GetShuffleResultForMultiPartResponse {

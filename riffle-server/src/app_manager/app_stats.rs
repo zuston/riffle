@@ -4,8 +4,7 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
-/// this struct is used to record the app level stats,
-/// such as received bytes, memory bytes, localfile bytes, hdfs bytes.
+/// Tracks received bytes and resident data bytes in each storage tier.
 #[derive(Clone, Debug, Default)]
 pub struct AppStats {
     inner: Arc<Inner>,
@@ -17,6 +16,7 @@ pub struct Inner {
     memory_bytes: AtomicU64,
     localfile_bytes: AtomicU64,
     hdfs_bytes: AtomicU64,
+    object_bytes: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -26,6 +26,11 @@ pub struct AppStatsSnapshot {
     pub memory_bytes: u64,
     pub localfile_bytes: u64,
     pub hdfs_bytes: u64,
+    pub object_bytes: u64,
+}
+
+fn is_zero(bytes: &u64) -> bool {
+    *bytes == 0
 }
 
 impl AppStats {
@@ -63,18 +68,31 @@ impl AppStats {
         RESIDENT_BYTES.sub(size as i64);
     }
 
+    pub fn inc_object(&self, size: u64) {
+        self.inner.object_bytes.fetch_add(size, Relaxed);
+        RESIDENT_BYTES.add(size as i64);
+    }
+
+    pub fn dec_object(&self, size: u64) {
+        self.inner.object_bytes.fetch_sub(size, Relaxed);
+        RESIDENT_BYTES.sub(size as i64);
+    }
+
     pub fn snapshot(&self) -> AppStatsSnapshot {
         let memory_bytes = self.inner.memory_bytes.load(Relaxed);
         let localfile_bytes = self.inner.localfile_bytes.load(Relaxed);
         let hdfs_bytes = self.inner.hdfs_bytes.load(Relaxed);
+        let object_bytes = self.inner.object_bytes.load(Relaxed);
         AppStatsSnapshot {
             received_bytes: self.inner.received_bytes.load(Relaxed),
             resident_bytes: memory_bytes
                 .saturating_add(localfile_bytes)
-                .saturating_add(hdfs_bytes),
+                .saturating_add(hdfs_bytes)
+                .saturating_add(object_bytes),
             memory_bytes,
             localfile_bytes,
             hdfs_bytes,
+            object_bytes,
         }
     }
 }
@@ -86,6 +104,8 @@ impl From<uniffle::ApplicationInfo> for AppStats {
             memory_bytes: AtomicU64::new(app_info.memory_size as u64),
             localfile_bytes: AtomicU64::new(app_info.local_total_size as u64),
             hdfs_bytes: AtomicU64::new(app_info.hadoop_total_size as u64),
+            // Only workers track object bytes.
+            object_bytes: AtomicU64::default(),
         });
         Self { inner }
     }

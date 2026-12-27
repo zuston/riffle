@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
+use strum_macros::EnumString;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MemoryStoreConfig {
@@ -85,6 +86,27 @@ impl MemoryStoreConfig {
 }
 
 // =========================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ObjectStoreConfig {
+    /// Bucket and optional key prefix, e.g. gs://bucket/shuffle or s3://bucket/shuffle.
+    pub root: String,
+    #[serde(default = "default_object_concurrency")]
+    pub max_concurrency: usize,
+    #[serde(default = "default_object_io_timeout_sec")]
+    pub io_timeout_sec: u64,
+}
+
+pub type GcsStoreConfig = ObjectStoreConfig;
+pub type S3StoreConfig = ObjectStoreConfig;
+
+fn default_object_concurrency() -> usize {
+    8
+}
+
+fn default_object_io_timeout_sec() -> u64 {
+    120
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HdfsStoreConfig {
@@ -316,7 +338,10 @@ impl LocalfileStoreConfig {
 pub struct RuntimeConfig {
     pub read_thread_num: usize,
     pub localfile_write_thread_num: usize,
-    pub hdfs_write_thread_num: usize,
+    /// Worker threads for HDFS, GCS, and S3 spills.
+    #[serde(alias = "hdfs_write_thread_num")]
+    pub remote_store_thread_num: usize,
+    /// Worker threads for the HTTP monitoring service.
     pub http_thread_num: usize,
     pub default_thread_num: usize,
     pub dispatch_thread_num: usize,
@@ -328,7 +353,7 @@ impl Default for RuntimeConfig {
         RuntimeConfig {
             read_thread_num: 100,
             localfile_write_thread_num: 100,
-            hdfs_write_thread_num: 20,
+            remote_store_thread_num: 20,
             http_thread_num: 2,
             default_thread_num: 10,
             dispatch_thread_num: 100,
@@ -486,6 +511,10 @@ pub struct Config {
     pub memory_store: Option<MemoryStoreConfig>,
     pub localfile_store: Option<LocalfileStoreConfig>,
     pub hdfs_store: Option<HdfsStoreConfig>,
+    pub gcs_store: Option<GcsStoreConfig>,
+    /// Configure AWS_REGION and credentials on both workers and clients.
+    /// Set AWS_ENDPOINT_URL_S3 to use a custom S3-compatible endpoint.
+    pub s3_store: Option<S3StoreConfig>,
 
     #[serde(default = "as_default_storage_type")]
     pub store_type: StorageType,
@@ -790,7 +819,7 @@ pub enum RotationConfig {
 
 // =========================================================
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Copy, Eq, Hash)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Copy, Eq, Hash, EnumString)]
 #[allow(non_camel_case_types)]
 pub enum StorageType {
     MEMORY = 1,
@@ -799,6 +828,14 @@ pub enum StorageType {
     HDFS = 4,
     MEMORY_HDFS = 5,
     MEMORY_LOCALFILE_HDFS = 7,
+    #[strum(serialize = "GCS", serialize = "gs")]
+    GCS = 8,
+    MEMORY_GCS = 9,
+    MEMORY_LOCALFILE_GCS = 11,
+    #[strum(serialize = "S3", serialize = "s3")]
+    S3 = 16,
+    MEMORY_S3 = 17,
+    MEMORY_LOCALFILE_S3 = 19,
 }
 
 impl Default for StorageType {
@@ -808,6 +845,11 @@ impl Default for StorageType {
 }
 
 impl StorageType {
+    /// Whether a concrete spill target is remote.
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::HDFS | Self::GCS | Self::S3)
+    }
+
     pub fn contains_localfile(storage_type: &StorageType) -> bool {
         let val = *storage_type as u8;
         val & *&StorageType::LOCALFILE as u8 != 0
@@ -816,6 +858,14 @@ impl StorageType {
     pub fn contains_memory(storage_type: &StorageType) -> bool {
         let val = *storage_type as u8;
         val & *&StorageType::MEMORY as u8 != 0
+    }
+
+    pub fn contains_gcs(&self) -> bool {
+        *self as u8 & Self::GCS as u8 != 0
+    }
+
+    pub fn contains_s3(&self) -> bool {
+        *self as u8 & Self::S3 as u8 != 0
     }
 
     pub fn contains_hdfs(storage_type: &StorageType) -> bool {
@@ -827,6 +877,20 @@ impl StorageType {
 const CONFIG_FILE_PATH_KEY: &str = "WORKER_CONFIG_PATH";
 
 impl Config {
+    pub(crate) fn object_store_config(&self) -> Option<(StorageType, &ObjectStoreConfig)> {
+        let (backend, config) = if self.store_type.contains_gcs() {
+            (StorageType::GCS, &self.gcs_store)
+        } else if self.store_type.contains_s3() {
+            (StorageType::S3, &self.s3_store)
+        } else {
+            return None;
+        };
+        let config = config
+            .as_ref()
+            .unwrap_or_else(|| panic!("Missing {backend:?} store configuration"));
+        Some((backend, config))
+    }
+
     pub fn from(cfg_path: &str) -> Self {
         let path = Path::new(cfg_path);
 
@@ -896,7 +960,8 @@ impl Config {
 mod test {
     use crate::config::{
         as_default_app_heartbeat_timeout_min, as_default_write_concurrency_per_disk, Config,
-        MemoryStoreConfig, RpcVersion, RuntimeConfig, StorageType, UrpcConfig, UrpcWriteMode,
+        GcsStoreConfig, MemoryStoreConfig, RpcVersion, RuntimeConfig, StorageType, UrpcConfig,
+        UrpcWriteMode,
     };
     use crate::store::mem::buffer::BufferType;
     use bytesize::ByteSize;
@@ -913,6 +978,48 @@ mod test {
 
         let stype = StorageType::MEMORY_LOCALFILE_HDFS;
         assert_eq!(true, StorageType::contains_hdfs(&stype));
+
+        assert!(StorageType::HDFS.is_remote());
+        assert!(StorageType::GCS.is_remote());
+        assert!(StorageType::S3.is_remote());
+        assert!(!StorageType::MEMORY.is_remote());
+        assert!(!StorageType::LOCALFILE.is_remote());
+    }
+
+    #[test]
+    fn storage_type_from_str() {
+        assert_eq!(StorageType::from_str("gs").unwrap(), StorageType::GCS);
+        assert_eq!(StorageType::from_str("s3").unwrap(), StorageType::S3);
+        assert_eq!(StorageType::from_str("GCS").unwrap(), StorageType::GCS);
+        assert_eq!(StorageType::from_str("S3").unwrap(), StorageType::S3);
+        assert!(StorageType::from_str("unknown").is_err());
+    }
+
+    #[test]
+    fn s3_storage_modes_select_the_s3_config() {
+        for (mode, localfile) in [("MEMORY_S3", false), ("MEMORY_LOCALFILE_S3", true)] {
+            let config: Config = toml::from_str(&format!(
+                r#"
+                store_type = "{mode}"
+                coordinator_quorum = []
+                [gcs_store]
+                root = "gs://other"
+                [s3_store]
+                root = "s3://bucket/shuffle"
+            "#
+            ))
+            .unwrap();
+            assert!(StorageType::contains_memory(&config.store_type));
+            assert_eq!(
+                StorageType::contains_localfile(&config.store_type),
+                localfile
+            );
+            let (backend, conf) = config.object_store_config().unwrap();
+            assert_eq!(backend, StorageType::S3);
+            assert_eq!(conf.root, "s3://bucket/shuffle");
+            assert_eq!(conf.max_concurrency, 8);
+            assert_eq!(conf.io_timeout_sec, 120);
+        }
     }
 
     #[test]
@@ -920,6 +1027,17 @@ mod test {
         let config =
             Config::create_mem_localfile_config(100, "20g".to_string(), "/tmp/a".to_string());
         println!("{:#?}", config);
+    }
+
+    #[test]
+    fn gcs_io_timeout_defaults_to_120_seconds_and_can_be_overridden() {
+        let root = r#"root = "gs://my-bucket/shuffle""#;
+        let default: GcsStoreConfig = toml::from_str(root).unwrap();
+        let custom: GcsStoreConfig =
+            toml::from_str(&format!("{root}\nio_timeout_sec = 30")).unwrap();
+
+        assert_eq!(default.io_timeout_sec, 120);
+        assert_eq!(custom.io_timeout_sec, 30);
     }
 
     #[test]
@@ -935,6 +1053,23 @@ mod test {
         let encoded = toml::to_string(&indexed).unwrap();
         assert!(encoded.contains("buffer_type = \"INDEXED\""));
         assert!(!encoded.contains("EXPERIMENTAL"));
+    }
+
+    #[test]
+    fn remote_store_threads_accept_legacy_name_and_keep_http_independent() {
+        let legacy: RuntimeConfig =
+            toml::from_str("hdfs_write_thread_num = 7\nhttp_thread_num = 3").unwrap();
+        let current: RuntimeConfig =
+            toml::from_str("remote_store_thread_num = 7\nhttp_thread_num = 3").unwrap();
+        assert_eq!(legacy, current);
+        assert_eq!(current.remote_store_thread_num, 7);
+        assert_eq!(current.http_thread_num, 3);
+
+        let http_only: RuntimeConfig = toml::from_str("http_thread_num = 3").unwrap();
+        assert_eq!(http_only.remote_store_thread_num, 20);
+        let encoded = toml::to_string(&legacy).unwrap();
+        assert!(encoded.contains("remote_store_thread_num = 7"));
+        assert!(!encoded.contains("hdfs_write_thread_num"));
     }
 
     #[test]
@@ -974,7 +1109,7 @@ mod test {
         [runtime_config]
         read_thread_num = 512
         localfile_write_thread_num = 60
-        hdfs_write_thread_num = 40
+        remote_store_thread_num = 40
         http_thread_num = 2
         default_thread_num = 4
         dispatch_thread_num = 4

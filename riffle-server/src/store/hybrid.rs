@@ -22,6 +22,8 @@ use crate::app_manager::request_context::{
 
 use crate::config::{Config, HybridStoreConfig, StorageType};
 use crate::error::WorkerError;
+#[cfg(any(feature = "gcs", feature = "s3"))]
+use crate::grpc::protobuf::uniffle::RemoteFile;
 use crate::metric::{
     GAUGE_MEMORY_SPILL_IN_FLIGHT_BYTES, GAUGE_MEMORY_SPILL_IN_FLIGHT_BYTES_OF_HUGE_PARTITION,
     GAUGE_MEMORY_SPILL_LOOKUP_MILLIS, GAUGE_MEMORY_SPILL_TO_HDFS, GAUGE_MEMORY_SPILL_TO_LOCALFILE,
@@ -32,6 +34,8 @@ use crate::metric::{
 use crate::store::hdfs::HdfsStore;
 use crate::store::localfile::LocalFileStore;
 use crate::store::memory::MemoryStore;
+#[cfg(any(feature = "gcs", feature = "s3"))]
+use crate::store::object::ObjectStore;
 
 use crate::store::{Persistent, RequireBufferResponse, ResponseData, ResponseDataIndex, Store};
 use anyhow::{anyhow, Result};
@@ -88,6 +92,13 @@ impl PersistentStore for HdfsStore {
     }
 }
 
+#[cfg(any(feature = "gcs", feature = "s3"))]
+impl PersistentStore for ObjectStore {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 const DEFAULT_MEMORY_SPILL_MAX_CONCURRENCY: i32 = 20;
 
 pub struct HybridStore {
@@ -139,10 +150,28 @@ impl HybridStore {
         }
 
         let mut persistent_stores: VecDeque<Arc<dyn PersistentStore>> = VecDeque::with_capacity(2);
+        if let Some((backend, conf)) = config.object_store_config() {
+            #[cfg(not(any(feature = "gcs", feature = "s3")))]
+            panic!(
+                "{store_type:?} requires building riffle-server with --features {}",
+                format!("{backend:?}").to_lowercase()
+            );
+
+            #[cfg(any(feature = "gcs", feature = "s3"))]
+            {
+                let store = ObjectStore::from(conf.clone());
+                assert_eq!(
+                    store.backend, backend,
+                    "Invalid root for {backend:?} storage"
+                );
+                persistent_stores.push_back(Arc::new(store));
+            }
+        }
+
         if StorageType::contains_localfile(&store_type) {
             let localfile_store =
                 LocalFileStore::from(config.localfile_store.unwrap(), runtime_manager.clone());
-            persistent_stores.push_back(Arc::new(localfile_store));
+            persistent_stores.push_front(Arc::new(localfile_store));
         }
 
         if StorageType::contains_hdfs(&store_type) {
@@ -287,19 +316,18 @@ impl HybridStore {
             .as_ref()
             .ok_or(anyhow!("empty warm store. It should not happen"))?;
         let cold = self.cold_store.as_ref().unwrap_or(warm);
-        let candidate_store = match &storage_type {
+        let candidate_store = if storage_type.is_remote() { cold } else { warm };
+        match &storage_type {
             StorageType::LOCALFILE => {
                 TOTAL_MEMORY_SPILL_TO_LOCALFILE.inc();
                 GAUGE_MEMORY_SPILL_TO_LOCALFILE.inc();
-                warm
             }
             StorageType::HDFS => {
                 TOTAL_MEMORY_SPILL_TO_HDFS.inc();
                 GAUGE_MEMORY_SPILL_TO_HDFS.inc();
-                cold
             }
-            _ => warm,
-        };
+            _ => {}
+        }
 
         let ctx = spill_message.ctx.clone();
         // when throwing the data lost error, it should fast fail for this partition data.
@@ -348,12 +376,8 @@ impl HybridStore {
             }
         };
 
-        // The following spill policies.
-        // 1. local store is unhealthy. spill to hdfs (This is disabled by default, which will slow down the performance)
-        // 2. event flushed to localfile failed. and exceed retry max cnt, fallback to hdfs
-        // 3. huge partition directly flush to hdfs (if flushing failed, falllback to localfile)
-
-        // normal assignment
+        // Each memory flight goes directly to one tier. Prefer the warm store
+        // unless it is unhealthy or the flight exceeds the cold threshold.
         let mut candidate_store = if warm.check_health().await? {
             let cold_spilled_size = self.memory_spill_to_cold_threshold_size.unwrap_or(u64::MAX);
             if cold_spilled_size < spill_size as u64 {
@@ -369,7 +393,7 @@ impl HybridStore {
         if let Some(huge_partition_spill_threshold) =
             self.huge_partition_memory_spill_to_hdfs_threshold_size
         {
-            // huge partition fallback to hdfs if size > threshold
+            // Huge partitions can use a separate threshold for the cold store.
             let app_manager = self.app_manager.get();
             if let Some(app_manager) = app_manager {
                 let app_id = &ctx.uid.app_id;
@@ -389,14 +413,14 @@ impl HybridStore {
                             candidate_store = cold;
                             // REWRITE: expanded if-let-chain into nested ifs for clarity and correctness
                             if let Some(stype) = spill_message.get_candidate_storage_type() {
-                                if stype == StorageType::HDFS
+                                if stype.is_remote()
                                     && spill_message.get_retry_counter() > 1
                                     && warm.check_health().await?
                                     && self.config.huge_partition_fallback_enable
                                 {
                                     candidate_store = warm;
                                     info!(
-                                        "Fallback to warm due to flushing HDFS failure for {:?}",
+                                        "Fallback to warm after {stype:?} flush failure for {:?}",
                                         &spill_message.ctx.uid
                                     );
                                 }
@@ -409,7 +433,7 @@ impl HybridStore {
             }
         }
 
-        // fallback assignment. propose hdfs always is active and stable
+        // Retry a failed warm write on the available cold store.
         if spill_message.get_retry_counter() >= 1 && !reset {
             candidate_store = cold;
         }
@@ -442,6 +466,15 @@ impl HybridStore {
             }
         }
         Ok(Default::default())
+    }
+
+    #[cfg(any(feature = "gcs", feature = "s3"))]
+    pub(crate) fn list_remote_files(&self, uid: &PartitionUId) -> Option<Vec<RemoteFile>> {
+        let store = self.cold_store.as_ref().or(self.warm_store.as_ref())?;
+        store
+            .as_any()
+            .downcast_ref::<ObjectStore>()?
+            .list_remote_files(uid)
     }
 
     pub async fn get_memory_buffer(

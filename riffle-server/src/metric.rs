@@ -458,6 +458,11 @@ pub static TOTAL_LOCALFILE_USED: Lazy<IntCounter> = Lazy::new(|| {
 pub static TOTAL_HDFS_USED: Lazy<IntCounter> = Lazy::new(|| {
     IntCounter::new("total_hdfs_used", "Total hdfs used").expect("metric should be created")
 });
+
+pub static TOTAL_OBJECT_USED: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::new("total_object_used", "Total object used").expect("metric should be created")
+});
+
 pub static GAUGE_MEMORY_USED: Lazy<IntGauge> =
     Lazy::new(|| IntGauge::new("memory_used", "memory used").expect("metric should be created"));
 pub static GAUGE_MEMORY_ALLOCATED: Lazy<IntGauge> = Lazy::new(|| {
@@ -1214,6 +1219,9 @@ fn register_custom_metrics() {
     REGISTRY
         .register(Box::new(TOTAL_HDFS_USED.clone()))
         .expect("total_hdfs_used must be registered");
+    REGISTRY
+        .register(Box::new(TOTAL_OBJECT_USED.clone()))
+        .expect("total_object_used must be registered");
     REGISTRY
         .register(Box::new(TOTAL_MEMORY_SPILL_OPERATION_FAILED.clone()))
         .expect("total_memory_spill_failed must be registered");

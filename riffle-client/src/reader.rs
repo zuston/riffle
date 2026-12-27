@@ -4,6 +4,8 @@ mod hybrid_read_handler;
 mod localfile_read_handler;
 mod memory_read_handler;
 mod multi_servers_read_handler;
+#[cfg(any(feature = "gcs", feature = "s3"))]
+mod object_read_handler;
 mod read_handler;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

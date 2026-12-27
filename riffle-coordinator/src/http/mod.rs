@@ -120,6 +120,7 @@ mod tests {
                 "memory_bytes": 20,
                 "localfile_bytes": 40,
                 "hdfs_bytes": 60,
+                "object_bytes": 0,
             })
         );
         assert_eq!(apps[1]["app_id"], "app-b");

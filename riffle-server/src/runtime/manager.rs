@@ -27,7 +27,7 @@ pub struct RuntimeManager {
     pub read_runtime: RuntimeRef,
     // for writing data
     pub localfile_write_runtime: RuntimeRef,
-    // for hdfs writing
+    // Shared by HDFS, GCS, and S3 spills.
     pub hdfs_write_runtime: RuntimeRef,
     // for http monitor service
     pub http_runtime: RuntimeRef,
@@ -65,8 +65,9 @@ impl RuntimeManager {
                 config.localfile_write_thread_num,
                 "localfile_write_thread_pool",
             ),
+            // Keep the existing thread name for the runtime metrics label.
             hdfs_write_runtime: create_runtime(
-                config.hdfs_write_thread_num,
+                config.remote_store_thread_num,
                 "hdfs_write_thread_pool",
             ),
             http_runtime: create_runtime(config.http_thread_num, "http_thread_pool"),

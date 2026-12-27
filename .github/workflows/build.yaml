@@ -75,6 +75,22 @@ jobs:
         working-directory: ./
         run: cargo test --verbose ${{ matrix.features }} -- --test-threads=1
 
+  s3-test:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_INCREMENTAL: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Protoc
+        uses: arduino/setup-protoc@v2
+        with:
+          version: "23.2"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Run S3 integration test with embedded s3s-fs
+        run: cargo test -p riffle-client --features s3-test --test s3_test --locked
+
   io-uring-tests:
     runs-on: ubuntu-22.04
     steps:

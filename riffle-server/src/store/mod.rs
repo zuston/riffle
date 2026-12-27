@@ -25,6 +25,8 @@ pub mod local;
 pub mod localfile;
 pub mod mem;
 pub mod memory;
+#[cfg(any(feature = "gcs", feature = "s3"))]
+pub mod object;
 pub mod spill;
 pub mod test_utils;
 use crate::app_manager::request_context::{

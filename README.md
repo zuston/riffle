@@ -201,7 +201,10 @@ huge_partition_memory_spill_to_hdfs_threshold_size = "64M"
 [runtime_config]
 read_thread_num = 100
 localfile_write_thread_num = 100
-hdfs_write_thread_num = 20
+# HDFS, GCS, and S3 spills. During rolling upgrades, use hdfs_write_thread_num
+# until all workers support the new name. Configure only one of the two keys.
+remote_store_thread_num = 20
+# HTTP monitoring and administration
 http_thread_num = 2
 default_thread_num = 10
 dispatch_thread_num = 100
