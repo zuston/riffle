@@ -22,7 +22,7 @@ use crate::app_manager::request_context::{
 
 use crate::config::{Config, HybridStoreConfig, StorageType};
 use crate::error::WorkerError;
-#[cfg(feature = "gcs")]
+#[cfg(any(feature = "gcs", feature = "s3"))]
 use crate::grpc::protobuf::uniffle::RemoteFile;
 use crate::metric::{
     GAUGE_MEMORY_SPILL_IN_FLIGHT_BYTES, GAUGE_MEMORY_SPILL_IN_FLIGHT_BYTES_OF_HUGE_PARTITION,
@@ -34,7 +34,7 @@ use crate::metric::{
 use crate::store::hdfs::HdfsStore;
 use crate::store::localfile::LocalFileStore;
 use crate::store::memory::MemoryStore;
-#[cfg(feature = "gcs")]
+#[cfg(any(feature = "gcs", feature = "s3"))]
 use crate::store::object::ObjectStore;
 
 use crate::store::{Persistent, RequireBufferResponse, ResponseData, ResponseDataIndex, Store};
@@ -92,7 +92,7 @@ impl PersistentStore for HdfsStore {
     }
 }
 
-#[cfg(feature = "gcs")]
+#[cfg(any(feature = "gcs", feature = "s3"))]
 impl PersistentStore for ObjectStore {
     fn as_any(&self) -> &dyn Any {
         self
@@ -150,10 +150,28 @@ impl HybridStore {
         }
 
         let mut persistent_stores: VecDeque<Arc<dyn PersistentStore>> = VecDeque::with_capacity(2);
+        if let Some((backend, conf)) = config.object_store_config() {
+            #[cfg(not(any(feature = "gcs", feature = "s3")))]
+            panic!(
+                "{store_type:?} requires building riffle-server with --features {}",
+                format!("{backend:?}").to_lowercase()
+            );
+
+            #[cfg(any(feature = "gcs", feature = "s3"))]
+            {
+                let store = ObjectStore::from(conf.clone());
+                assert_eq!(
+                    store.backend, backend,
+                    "Invalid root for {backend:?} storage"
+                );
+                persistent_stores.push_back(Arc::new(store));
+            }
+        }
+
         if StorageType::contains_localfile(&store_type) {
             let localfile_store =
                 LocalFileStore::from(config.localfile_store.unwrap(), runtime_manager.clone());
-            persistent_stores.push_back(Arc::new(localfile_store));
+            persistent_stores.push_front(Arc::new(localfile_store));
         }
 
         if StorageType::contains_hdfs(&store_type) {
@@ -164,17 +182,6 @@ impl HybridStore {
             let hdfs_store = HdfsStore::from(config.hdfs_store.unwrap(), &runtime_manager);
             #[cfg(feature = "hdfs")]
             persistent_stores.push_back(Arc::new(hdfs_store));
-        }
-
-        if store_type.contains_gcs() {
-            #[cfg(not(feature = "gcs"))]
-            panic!("{store_type:?} requires building riffle-server with --features gcs");
-
-            #[cfg(feature = "gcs")]
-            {
-                let conf = config.gcs_store.expect("Missing [gcs_store] configuration");
-                persistent_stores.push_back(Arc::new(ObjectStore::from(conf)));
-            }
         }
 
         let hybrid_conf = config.hybrid_store;
@@ -309,20 +316,18 @@ impl HybridStore {
             .as_ref()
             .ok_or(anyhow!("empty warm store. It should not happen"))?;
         let cold = self.cold_store.as_ref().unwrap_or(warm);
-        let candidate_store = match &storage_type {
+        let candidate_store = if storage_type.is_remote() { cold } else { warm };
+        match &storage_type {
             StorageType::LOCALFILE => {
                 TOTAL_MEMORY_SPILL_TO_LOCALFILE.inc();
                 GAUGE_MEMORY_SPILL_TO_LOCALFILE.inc();
-                warm
             }
             StorageType::HDFS => {
                 TOTAL_MEMORY_SPILL_TO_HDFS.inc();
                 GAUGE_MEMORY_SPILL_TO_HDFS.inc();
-                cold
             }
-            StorageType::GCS => cold,
-            _ => warm,
-        };
+            _ => {}
+        }
 
         let ctx = spill_message.ctx.clone();
         // when throwing the data lost error, it should fast fail for this partition data.
@@ -408,7 +413,7 @@ impl HybridStore {
                             candidate_store = cold;
                             // REWRITE: expanded if-let-chain into nested ifs for clarity and correctness
                             if let Some(stype) = spill_message.get_candidate_storage_type() {
-                                if matches!(stype, StorageType::HDFS | StorageType::GCS)
+                                if stype.is_remote()
                                     && spill_message.get_retry_counter() > 1
                                     && warm.check_health().await?
                                     && self.config.huge_partition_fallback_enable
@@ -463,7 +468,7 @@ impl HybridStore {
         Ok(Default::default())
     }
 
-    #[cfg(feature = "gcs")]
+    #[cfg(any(feature = "gcs", feature = "s3"))]
     pub(crate) fn list_remote_files(&self, uid: &PartitionUId) -> Option<Vec<RemoteFile>> {
         let store = self.cold_store.as_ref().or(self.warm_store.as_ref())?;
         store

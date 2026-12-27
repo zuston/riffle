@@ -484,8 +484,13 @@ impl ShuffleServer for DefaultShuffleServer {
         &self,
         request: Request<ListRemoteFileSetRequest>,
     ) -> Result<Response<ListRemoteFileSetResponse>, Status> {
-        #[cfg(feature = "gcs")]
-        if self.app_manager_ref.get_config().store_type.contains_gcs() {
+        #[cfg(any(feature = "gcs", feature = "s3"))]
+        if self
+            .app_manager_ref
+            .get_config()
+            .object_store_config()
+            .is_some()
+        {
             let req = request.into_inner();
             let app_id = ApplicationId::from(&req.app_id);
             let uid = PartitionUId::new(&app_id, req.shuffle_id, req.partition_id);

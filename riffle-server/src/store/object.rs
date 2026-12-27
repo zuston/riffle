@@ -20,7 +20,7 @@ use crate::app_manager::request_context::{
     RegisterAppContext, ReleaseTicketContext, WritingViewContext,
 };
 use crate::app_manager::SHUFFLE_SERVER_ID;
-use crate::config::{GcsStoreConfig, StorageType};
+use crate::config::{ObjectStoreConfig, StorageType};
 use crate::ddashmap::DDashMap;
 use crate::error::WorkerError;
 use crate::grpc::protobuf::uniffle::RemoteFile;
@@ -29,7 +29,34 @@ use crate::store::spill::hierarchy_event_bus::MAX_CONCURRENCY;
 type ShuffleId = i32;
 type PartitionId = i32;
 
-/// Build a GCS operator with the same authentication and emulator settings on both ends.
+/// Workers and readers use the same endpoint and credential discovery rules.
+pub fn object_operator(
+    scheme: &str,
+    bucket: &str,
+    prefix: &str,
+    io_timeout: Duration,
+) -> Result<Operator> {
+    match scheme {
+        #[cfg(feature = "gcs")]
+        "gs" => gcs_operator(bucket, prefix, io_timeout),
+        #[cfg(feature = "s3")]
+        "s3" => {
+            // OpenDAL reads AWS_REGION, AWS_ENDPOINT_URL and credentials from the AWS config.
+            let mut builder = services::S3::default().bucket(bucket).root(prefix);
+            if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL_S3") {
+                builder = builder.endpoint(&endpoint);
+            }
+            Ok(Operator::new(builder)?
+                .layer(TimeoutLayer::new().with_io_timeout(io_timeout))
+                .finish())
+        }
+        _ => Err(anyhow!(
+            "Unsupported or disabled object storage scheme: {scheme}"
+        )),
+    }
+}
+
+#[cfg(feature = "gcs")]
 pub fn gcs_operator(bucket: &str, prefix: &str, io_timeout: Duration) -> Result<Operator> {
     let mut builder = services::Gcs::default().bucket(bucket).root(prefix);
     if let Ok(host) = std::env::var("STORAGE_EMULATOR_HOST") {
@@ -45,6 +72,7 @@ pub fn gcs_operator(bucket: &str, prefix: &str, io_timeout: Duration) -> Result<
 }
 
 pub struct ObjectStore {
+    pub(super) backend: StorageType,
     operator: Operator,
     uri_prefix: String,
     worker_id: String,
@@ -54,18 +82,36 @@ pub struct ObjectStore {
 }
 
 impl ObjectStore {
-    pub fn from(conf: GcsStoreConfig) -> Self {
-        let location = conf
+    pub fn from(conf: ObjectStoreConfig) -> Self {
+        Self::build(conf, object_operator)
+    }
+
+    fn build(
+        conf: ObjectStoreConfig,
+        create: fn(&str, &str, &str, Duration) -> Result<Operator>,
+    ) -> Self {
+        let (scheme, location) = conf
             .root
             .trim_end_matches('/')
-            .strip_prefix("gs://")
-            .expect("gcs_store.root must be gs://bucket[/prefix]");
+            .split_once("://")
+            .expect("Expected gs://bucket[/prefix] or s3://bucket[/prefix]");
+        let backend = match scheme {
+            "gs" => StorageType::GCS,
+            "s3" => StorageType::S3,
+            _ => panic!("Unsupported object storage scheme: {scheme}"),
+        };
         let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
-        let operator = gcs_operator(bucket, prefix, Duration::from_secs(conf.io_timeout_sec))
-            .expect("Failed to initialize GCS storage");
+        let operator = create(
+            scheme,
+            bucket,
+            prefix,
+            Duration::from_secs(conf.io_timeout_sec),
+        )
+        .expect("Failed to initialize object storage");
         Self {
             // OpenDAL normalizes its root to "/" or "/prefix/".
-            uri_prefix: format!("gs://{bucket}{}", operator.info().root()),
+            uri_prefix: format!("{scheme}://{bucket}{}", operator.info().root()),
+            backend,
             operator,
             worker_id: SHUFFLE_SERVER_ID
                 .get()
@@ -105,7 +151,7 @@ impl Store for ObjectStore {
     }
 
     async fn storage_type(&self) -> StorageType {
-        StorageType::GCS
+        self.backend
     }
 
     async fn check_health(&self) -> Result<bool> {
@@ -184,7 +230,7 @@ impl Store for ObjectStore {
         &self,
         _: ReadingIndexViewContext,
     ) -> Result<ResponseDataIndex, WorkerError> {
-        // In MEMORY_GCS the local index probe reaches this store. There are no
+        // Without a local disk the local index probe reaches this store. There are no
         // local blocks, so the reader can proceed to listRemoteFileSet.
         Ok(ResponseDataIndex::Local(Default::default()))
     }
@@ -268,15 +314,23 @@ mod tests {
     use crate::store::Block;
     use bytes::Bytes;
 
+    const ROOT: &str = if cfg!(feature = "s3") {
+        "s3://test-bucket"
+    } else {
+        "gs://test-bucket"
+    };
+
     fn memory_store(app_id: &ApplicationId, root: &str) -> Result<ObjectStore> {
         SHUFFLE_SERVER_ID.get_or_init(|| "10.0.0.1-19999".to_owned());
-        let mut store = ObjectStore::from(GcsStoreConfig {
+        let conf = ObjectStoreConfig {
             root: root.to_owned(),
             max_concurrency: 2,
             io_timeout_sec: 120,
+        };
+        // Keep the URI parsing and OpenDAL root normalization independent of cloud credentials.
+        let store = ObjectStore::build(conf, |_, _, prefix, _| {
+            Ok(Operator::new(services::Memory::default().root(prefix))?.finish())
         });
-        // Exercise the GCS root handling but keep all object I/O in memory.
-        store.operator = Operator::new(services::Memory::default())?.finish();
         store.register_app(RegisterAppContext {
             app_id: app_id.to_string(),
             app_config_options: Default::default(),
@@ -298,7 +352,14 @@ mod tests {
     #[tokio::test]
     async fn read_spilled_blocks_by_index_and_purge_app() -> Result<()> {
         let app_id = ApplicationId::mock();
-        let store = memory_store(&app_id, "gs://test-bucket/shuffle/")?;
+        let root = format!("{ROOT}/shuffle/");
+        let store = memory_store(&app_id, &root)?;
+        let expected = if cfg!(feature = "s3") {
+            StorageType::S3
+        } else {
+            StorageType::GCS
+        };
+        assert_eq!(store.storage_type().await, expected);
         let uid = PartitionUId::new(&app_id, 1, 2);
         let stats = AppStats::default();
         assert!(store.list_remote_files(&uid).unwrap().is_empty());
@@ -314,7 +375,7 @@ mod tests {
         let files = store.list_remote_files(&uid).unwrap();
         assert_eq!(files.len(), 1);
         let file = &files[0];
-        let key = file.path.strip_prefix("gs://test-bucket/shuffle/").unwrap();
+        let key = file.path.strip_prefix(&root).unwrap();
         assert_eq!(key, format!("{app_id}/1/2-2/{}_0.rfl", store.worker_id));
         assert_eq!(file.data_length, 8);
         assert_eq!(file.index_length as usize, blocks.len() * INDEX_BLOCK_SIZE);
@@ -369,7 +430,7 @@ mod tests {
     #[tokio::test]
     async fn purge_shuffle_only_deletes_its_own_spills() -> Result<()> {
         let app_id = ApplicationId::mock();
-        let store = memory_store(&app_id, "gs://test-bucket")?;
+        let store = memory_store(&app_id, ROOT)?;
         let uid = PartitionUId::new(&app_id, 1, 0);
         let other = PartitionUId::new(&app_id, 2, 0);
         let stats = AppStats::default();
@@ -384,14 +445,14 @@ mod tests {
         }
         let files = store.list_remote_files(&uid).unwrap();
         assert_eq!(files.len(), 2);
-        let prefix = format!("gs://test-bucket/{app_id}/1/0-0/{}", store.worker_id);
+        let prefix = format!("{ROOT}/{app_id}/1/0-0/{}", store.worker_id);
         assert_eq!(files[0].path, format!("{prefix}_0.rfl"));
         assert_eq!(files[1].path, format!("{prefix}_1.rfl"));
         let remaining = store.list_remote_files(&other).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(
             remaining[0].path,
-            format!("gs://test-bucket/{app_id}/2/0-0/{}_2.rfl", store.worker_id)
+            format!("{ROOT}/{app_id}/2/0-0/{}_2.rfl", store.worker_id)
         );
 
         let reason = PurgeReason::SHUFFLE_LEVEL_EXPLICIT_UNREGISTER(app_id, uid.shuffle_id);
@@ -399,12 +460,13 @@ mod tests {
             .purge(&PurgeDataContext::new(&reason, stats.clone()))
             .await?;
         assert!(store.list_remote_files(&uid).unwrap().is_empty());
+        let root = format!("{ROOT}/");
         for file in files {
-            let key = file.path.strip_prefix("gs://test-bucket/").unwrap();
+            let key = file.path.strip_prefix(&root).unwrap();
             assert!(!store.operator.exists(key).await?);
         }
         assert_eq!(store.list_remote_files(&other).unwrap(), remaining);
-        let key = remaining[0].path.strip_prefix("gs://test-bucket/").unwrap();
+        let key = remaining[0].path.strip_prefix(&root).unwrap();
         assert!(store.operator.exists(key).await?);
         assert_eq!(stats.snapshot().object_bytes, 4);
         Ok(())

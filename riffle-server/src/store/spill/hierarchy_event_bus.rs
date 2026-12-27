@@ -100,18 +100,16 @@ impl HierarchyEventBus<SpillMessage> {
             queue,
         );
 
-        // HDFS and GCS are mutually exclusive and share the remote I/O runtime.
-        let (remote_type, name, concurrency) = if let Some(gcs) = config
-            .gcs_store
-            .as_ref()
-            .filter(|_| config.store_type.contains_gcs())
-        {
-            let limit = gcs.max_concurrency.clamp(1, MAX_CONCURRENCY);
-            (
-                StorageType::GCS,
-                "Hierarchy-Child-gcs",
-                StaticConfRef::new(limit).into(),
-            )
+        // HDFS and object storage share the remote I/O runtime.
+        let object = config.object_store_config();
+        let (remote_type, name, concurrency) = if let Some((backend, conf)) = object {
+            let limit = conf.max_concurrency.clamp(1, MAX_CONCURRENCY);
+            let name = if backend == StorageType::GCS {
+                "Hierarchy-Child-gcs"
+            } else {
+                "Hierarchy-Child-s3"
+            };
+            (backend, name, StaticConfRef::new(limit).into())
         } else {
             let hdfs_concurrency = match config.hybrid_store.memory_spill_to_hdfs_concurrency {
                 Some(_) => reconf_manager

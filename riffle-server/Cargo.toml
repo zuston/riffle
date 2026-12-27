@@ -55,6 +55,7 @@ memory-prof = [
 hdfs = ["dep:hdfs-native"]
 
 gcs = ["dep:opendal", "opendal/services-gcs"]
+s3 = ["dep:opendal", "opendal/services-s3"]
 
 hdrs = ["hdfs", "dep:hdrs"]
 

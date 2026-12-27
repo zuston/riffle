@@ -9,7 +9,7 @@ use opendal::layers::RetryLayer;
 use opendal::Operator;
 use riffle_proto::uniffle::{ListRemoteFileSetRequest, RemoteFile, StatusCode};
 use riffle_server::store::index_codec::{IndexBlock, IndexCodec, INDEX_BLOCK_SIZE};
-use riffle_server::store::object::gcs_operator;
+use riffle_server::store::object::object_operator;
 
 use super::buffer::ReadBatch;
 use super::read_handler::{PartitionReadContext, ReadHandler, READ_BATCH_BYTES};
@@ -20,7 +20,7 @@ pub(super) struct ObjectReadHandler<'a> {
     context: PartitionReadContext<'a>,
     block_ids: HashSet<i64>,
     files: Option<std::vec::IntoIter<RemoteFile>>,
-    operator: Option<(String, Operator)>,
+    operator: Option<(String, String, Operator)>,
     current: Option<IndexedObject>,
 }
 
@@ -64,10 +64,12 @@ impl<'a> ObjectReadHandler<'a> {
     }
 
     async fn open(&mut self, file: &RemoteFile) -> Result<IndexedObject> {
-        let (bucket, key) = file
+        let (scheme, location) = file
             .path
-            .strip_prefix("gs://")
-            .and_then(|location| location.split_once('/'))
+            .split_once("://")
+            .context("missing object storage scheme")?;
+        let (bucket, key) = location
+            .split_once('/')
             .filter(|(bucket, key)| {
                 !bucket.is_empty()
                     && bucket
@@ -76,7 +78,7 @@ impl<'a> ObjectReadHandler<'a> {
                     && !key.is_empty()
                     && !key.ends_with('/')
             })
-            .context("expected gs://bucket/object")?;
+            .context("expected gs://bucket/object or s3://bucket/object")?;
         ensure!(
             file.data_length > 0
                 && file.index_length > 0
@@ -90,11 +92,13 @@ impl<'a> ObjectReadHandler<'a> {
             .context("object index range overflow")?;
 
         let operator = match &self.operator {
-            Some((name, operator)) if name == bucket => operator.clone(),
+            Some((protocol, name, operator)) if protocol == scheme && name == bucket => {
+                operator.clone()
+            }
             _ => {
-                let operator = gcs_operator(bucket, "", Duration::from_secs(120))?
+                let operator = object_operator(scheme, bucket, "", Duration::from_secs(120))?
                     .layer(RetryLayer::new().with_jitter());
-                self.operator = Some((bucket.to_owned(), operator.clone()));
+                self.operator = Some((scheme.to_owned(), bucket.to_owned(), operator.clone()));
                 operator
             }
         };
@@ -222,6 +226,8 @@ mod tests {
     use crate::rpc_client::ServerCoonPool;
     use crate::{CompressionCodec, Endpoint, ShuffleAssignment, ShuffleHandle};
 
+    const SCHEME: &str = if cfg!(feature = "s3") { "s3" } else { "gs" };
+
     fn shuffle() -> ShuffleHandle {
         ShuffleHandle {
             app_id: "app".into(),
@@ -248,7 +254,7 @@ mod tests {
         };
         let mut handler = ObjectReadHandler::new(context, ids.iter().copied().collect());
         handler.files = Some(files.into_iter());
-        handler.operator = Some(("test-bucket".into(), operator));
+        handler.operator = Some((SCHEME.into(), "test-bucket".into(), operator));
         Ok(handler)
     }
 
@@ -271,7 +277,7 @@ mod tests {
             data.extend_from_slice(&block);
         }
         let file = RemoteFile {
-            path: format!("gs://test-bucket/{key}"),
+            path: format!("{SCHEME}://test-bucket/{key}"),
             data_length: data.len() as i64,
             index_length: index.len() as i64,
         };
@@ -315,6 +321,16 @@ mod tests {
         let operator = Operator::new(services::Memory::default())?.finish();
         let (file, mut data) = object("a.rfl", &[1])?;
         let mut handler = reader(&shuffle, operator.clone(), vec![], &[1])?;
+        // A bucket with the same name on another scheme must not reuse the cached operator.
+        let mut other = file.clone();
+        other.path = "unsupported://test-bucket/a.rfl".into();
+        let err = handler
+            .open(&other)
+            .await
+            .err()
+            .context("accepted unknown scheme")?;
+        assert!(err.to_string().contains("unsupported"));
+
         let mut invalid = file.clone();
         invalid.index_length -= 1;
         let err = handler

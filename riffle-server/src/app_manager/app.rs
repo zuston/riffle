@@ -16,7 +16,7 @@ use crate::config_ref::{ByteString, ConfigOption};
 use crate::constant::ALL_LABEL;
 use crate::ddashmap::DDashMap;
 use crate::error::WorkerError;
-#[cfg(feature = "gcs")]
+#[cfg(any(feature = "gcs", feature = "s3"))]
 use crate::grpc::protobuf::uniffle::RemoteFile;
 use crate::metric::{
     BLOCK_ID_NUMBER, GAUGE_HUGE_PARTITION_NUMBER, GAUGE_PARTITION_NUMBER, HARD_SPLIT_COUNTER,
@@ -204,7 +204,7 @@ impl App {
         Ok(())
     }
 
-    #[cfg(feature = "gcs")]
+    #[cfg(any(feature = "gcs", feature = "s3"))]
     pub(crate) fn list_remote_files(
         &self,
         uid: &PartitionUId,

@@ -87,20 +87,23 @@ impl MemoryStoreConfig {
 // =========================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct GcsStoreConfig {
-    /// Bucket and optional common key prefix, e.g. gs://my-bucket/shuffle.
+pub struct ObjectStoreConfig {
+    /// Bucket and optional key prefix, e.g. gs://bucket/shuffle or s3://bucket/shuffle.
     pub root: String,
-    #[serde(default = "default_gcs_concurrency")]
+    #[serde(default = "default_object_concurrency")]
     pub max_concurrency: usize,
-    #[serde(default = "default_gcs_io_timeout_sec")]
+    #[serde(default = "default_object_io_timeout_sec")]
     pub io_timeout_sec: u64,
 }
 
-fn default_gcs_concurrency() -> usize {
+pub type GcsStoreConfig = ObjectStoreConfig;
+pub type S3StoreConfig = ObjectStoreConfig;
+
+fn default_object_concurrency() -> usize {
     8
 }
 
-fn default_gcs_io_timeout_sec() -> u64 {
+fn default_object_io_timeout_sec() -> u64 {
     120
 }
 
@@ -505,6 +508,9 @@ pub struct Config {
     pub localfile_store: Option<LocalfileStoreConfig>,
     pub hdfs_store: Option<HdfsStoreConfig>,
     pub gcs_store: Option<GcsStoreConfig>,
+    /// Configure AWS_REGION and credentials on both workers and clients.
+    /// Set AWS_ENDPOINT_URL_S3 for an S3-compatible service such as RustFS.
+    pub s3_store: Option<S3StoreConfig>,
 
     #[serde(default = "as_default_storage_type")]
     pub store_type: StorageType,
@@ -821,6 +827,9 @@ pub enum StorageType {
     GCS = 8,
     MEMORY_GCS = 9,
     MEMORY_LOCALFILE_GCS = 11,
+    S3 = 16,
+    MEMORY_S3 = 17,
+    MEMORY_LOCALFILE_S3 = 19,
 }
 
 impl Default for StorageType {
@@ -830,6 +839,11 @@ impl Default for StorageType {
 }
 
 impl StorageType {
+    /// Whether a concrete spill target is remote.
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::HDFS | Self::GCS | Self::S3)
+    }
+
     pub fn contains_localfile(storage_type: &StorageType) -> bool {
         let val = *storage_type as u8;
         val & *&StorageType::LOCALFILE as u8 != 0
@@ -844,6 +858,10 @@ impl StorageType {
         *self as u8 & Self::GCS as u8 != 0
     }
 
+    pub fn contains_s3(&self) -> bool {
+        *self as u8 & Self::S3 as u8 != 0
+    }
+
     pub fn contains_hdfs(storage_type: &StorageType) -> bool {
         let val = *storage_type as u8;
         val & *&StorageType::HDFS as u8 != 0
@@ -853,6 +871,20 @@ impl StorageType {
 const CONFIG_FILE_PATH_KEY: &str = "WORKER_CONFIG_PATH";
 
 impl Config {
+    pub(crate) fn object_store_config(&self) -> Option<(StorageType, &ObjectStoreConfig)> {
+        let (backend, config) = if self.store_type.contains_gcs() {
+            (StorageType::GCS, &self.gcs_store)
+        } else if self.store_type.contains_s3() {
+            (StorageType::S3, &self.s3_store)
+        } else {
+            return None;
+        };
+        let config = config
+            .as_ref()
+            .unwrap_or_else(|| panic!("Missing {backend:?} store configuration"));
+        Some((backend, config))
+    }
+
     pub fn from(cfg_path: &str) -> Self {
         let path = Path::new(cfg_path);
 
@@ -940,6 +972,39 @@ mod test {
 
         let stype = StorageType::MEMORY_LOCALFILE_HDFS;
         assert_eq!(true, StorageType::contains_hdfs(&stype));
+
+        assert!(StorageType::HDFS.is_remote());
+        assert!(StorageType::GCS.is_remote());
+        assert!(StorageType::S3.is_remote());
+        assert!(!StorageType::MEMORY.is_remote());
+        assert!(!StorageType::LOCALFILE.is_remote());
+    }
+
+    #[test]
+    fn s3_storage_modes_select_the_s3_config() {
+        for (mode, localfile) in [("MEMORY_S3", false), ("MEMORY_LOCALFILE_S3", true)] {
+            let config: Config = toml::from_str(&format!(
+                r#"
+                store_type = "{mode}"
+                coordinator_quorum = []
+                [gcs_store]
+                root = "gs://other"
+                [s3_store]
+                root = "s3://bucket/shuffle"
+            "#
+            ))
+            .unwrap();
+            assert!(StorageType::contains_memory(&config.store_type));
+            assert_eq!(
+                StorageType::contains_localfile(&config.store_type),
+                localfile
+            );
+            let (backend, conf) = config.object_store_config().unwrap();
+            assert_eq!(backend, StorageType::S3);
+            assert_eq!(conf.root, "s3://bucket/shuffle");
+            assert_eq!(conf.max_concurrency, 8);
+            assert_eq!(conf.io_timeout_sec, 120);
+        }
     }
 
     #[test]

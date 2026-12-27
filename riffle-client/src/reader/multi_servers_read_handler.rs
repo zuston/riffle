@@ -6,7 +6,7 @@ use super::buffer::ReadBatch;
 use super::hybrid_read_handler::HybridReadHandler;
 use super::localfile_read_handler::LocalfileReadHandler;
 use super::memory_read_handler::MemoryReadHandler;
-#[cfg(feature = "gcs")]
+#[cfg(any(feature = "gcs", feature = "s3"))]
 use super::object_read_handler::ObjectReadHandler;
 use super::read_handler::{PartitionReadContext, ReadHandler};
 use crate::rpc_client::{ServerConnOptions, ServerCoonPool};
@@ -96,7 +96,7 @@ impl ReadHandler for MultiServersReadHandler<'_> {
                     context.clone(),
                     expected_block_ids.clone(),
                 )),
-                #[cfg(feature = "gcs")]
+                #[cfg(any(feature = "gcs", feature = "s3"))]
                 Box::new(ObjectReadHandler::new(
                     context.clone(),
                     expected_block_ids.clone(),
