@@ -30,14 +30,15 @@ type ShuffleId = i32;
 type PartitionId = i32;
 
 pub fn object_operator(
-    scheme: &str,
+    backend: StorageType,
     bucket: &str,
     prefix: &str,
     io_timeout: Duration,
 ) -> Result<Operator> {
-    match scheme {
+    let timeout = TimeoutLayer::new().with_io_timeout(io_timeout);
+    match backend {
         #[cfg(feature = "gcs")]
-        "gs" => {
+        StorageType::GCS => {
             let mut builder = services::Gcs::default().bucket(bucket).root(prefix);
             if let Ok(host) = std::env::var("STORAGE_EMULATOR_HOST") {
                 builder = builder
@@ -46,24 +47,17 @@ pub fn object_operator(
                     .disable_vm_metadata()
                     .allow_anonymous();
             }
-            Ok(Operator::new(builder)?
-                .layer(TimeoutLayer::new().with_io_timeout(io_timeout))
-                .finish())
+            Ok(Operator::new(builder)?.layer(timeout).finish())
         }
         #[cfg(feature = "s3")]
-        "s3" => {
-            // OpenDAL reads AWS_REGION, AWS_ENDPOINT_URL and credentials from the AWS config.
-            let mut builder = services::S3::default().bucket(bucket).root(prefix);
-            if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL_S3") {
-                builder = builder.endpoint(&endpoint);
-            }
-            Ok(Operator::new(builder)?
-                .layer(TimeoutLayer::new().with_io_timeout(io_timeout))
-                .finish())
+        StorageType::S3 => {
+            let builder = services::S3::default()
+                .bucket(bucket)
+                .root(prefix)
+                .endpoint(&std::env::var("AWS_ENDPOINT_URL_S3").unwrap_or_default());
+            Ok(Operator::new(builder)?.layer(timeout).finish())
         }
-        _ => Err(anyhow!(
-            "Unsupported or disabled object storage scheme: {scheme}"
-        )),
+        _ => Err(anyhow!("Unsupported or disabled object store: {backend:?}")),
     }
 }
 
@@ -84,26 +78,20 @@ impl ObjectStore {
 
     fn build(
         conf: ObjectStoreConfig,
-        create: fn(&str, &str, &str, Duration) -> Result<Operator>,
+        create: fn(StorageType, &str, &str, Duration) -> Result<Operator>,
     ) -> Self {
         let (scheme, location) = conf
             .root
             .trim_end_matches('/')
             .split_once("://")
             .expect("Expected gs://bucket[/prefix] or s3://bucket[/prefix]");
-        let backend = match scheme {
-            "gs" => StorageType::GCS,
-            "s3" => StorageType::S3,
-            _ => panic!("Unsupported object storage scheme: {scheme}"),
-        };
+        let backend = scheme
+            .parse()
+            .unwrap_or_else(|_| panic!("Unsupported object storage scheme: {scheme}"));
         let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
-        let operator = create(
-            scheme,
-            bucket,
-            prefix,
-            Duration::from_secs(conf.io_timeout_sec),
-        )
-        .expect("Failed to initialize object storage");
+        let timeout = Duration::from_secs(conf.io_timeout_sec);
+        let operator =
+            create(backend, bucket, prefix, timeout).expect("Failed to initialize object storage");
         Self {
             // OpenDAL normalizes its root to "/" or "/prefix/".
             uri_prefix: format!("{scheme}://{bucket}{}", operator.info().root()),

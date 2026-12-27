@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
+use strum_macros::EnumString;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MemoryStoreConfig {
@@ -815,7 +816,7 @@ pub enum RotationConfig {
 
 // =========================================================
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Copy, Eq, Hash)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Copy, Eq, Hash, EnumString)]
 #[allow(non_camel_case_types)]
 pub enum StorageType {
     MEMORY = 1,
@@ -824,9 +825,11 @@ pub enum StorageType {
     HDFS = 4,
     MEMORY_HDFS = 5,
     MEMORY_LOCALFILE_HDFS = 7,
+    #[strum(serialize = "GCS", serialize = "gs")]
     GCS = 8,
     MEMORY_GCS = 9,
     MEMORY_LOCALFILE_GCS = 11,
+    #[strum(serialize = "S3", serialize = "s3")]
     S3 = 16,
     MEMORY_S3 = 17,
     MEMORY_LOCALFILE_S3 = 19,
@@ -978,6 +981,15 @@ mod test {
         assert!(StorageType::S3.is_remote());
         assert!(!StorageType::MEMORY.is_remote());
         assert!(!StorageType::LOCALFILE.is_remote());
+    }
+
+    #[test]
+    fn storage_type_from_str() {
+        assert_eq!(StorageType::from_str("gs").unwrap(), StorageType::GCS);
+        assert_eq!(StorageType::from_str("s3").unwrap(), StorageType::S3);
+        assert_eq!(StorageType::from_str("GCS").unwrap(), StorageType::GCS);
+        assert_eq!(StorageType::from_str("S3").unwrap(), StorageType::S3);
+        assert!(StorageType::from_str("unknown").is_err());
     }
 
     #[test]

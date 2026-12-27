@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 use opendal::layers::RetryLayer;
 use opendal::Operator;
 use riffle_proto::uniffle::{ListRemoteFileSetRequest, RemoteFile, StatusCode};
+use riffle_server::config::StorageType;
 use riffle_server::store::index_codec::{IndexBlock, IndexCodec, INDEX_BLOCK_SIZE};
 use riffle_server::store::object::object_operator;
 
@@ -20,7 +21,7 @@ pub(super) struct ObjectReadHandler<'a> {
     context: PartitionReadContext<'a>,
     block_ids: HashSet<i64>,
     files: Option<std::vec::IntoIter<RemoteFile>>,
-    operator: Option<(String, String, Operator)>,
+    operator: Option<(StorageType, String, Operator)>,
     current: Option<IndexedObject>,
 }
 
@@ -68,6 +69,9 @@ impl<'a> ObjectReadHandler<'a> {
             .path
             .split_once("://")
             .context("missing object storage scheme")?;
+        let backend = scheme
+            .parse::<StorageType>()
+            .with_context(|| format!("unsupported object storage scheme: {scheme}"))?;
         let (bucket, key) = location
             .split_once('/')
             .filter(|(bucket, key)| {
@@ -92,13 +96,13 @@ impl<'a> ObjectReadHandler<'a> {
             .context("object index range overflow")?;
 
         let operator = match &self.operator {
-            Some((protocol, name, operator)) if protocol == scheme && name == bucket => {
+            Some((cached, name, operator)) if *cached == backend && name == bucket => {
                 operator.clone()
             }
             _ => {
-                let operator = object_operator(scheme, bucket, "", Duration::from_secs(120))?
+                let operator = object_operator(backend, bucket, "", Duration::from_secs(120))?
                     .layer(RetryLayer::new().with_jitter());
-                self.operator = Some((scheme.to_owned(), bucket.to_owned(), operator.clone()));
+                self.operator = Some((backend, bucket.to_owned(), operator.clone()));
                 operator
             }
         };
@@ -254,7 +258,7 @@ mod tests {
         };
         let mut handler = ObjectReadHandler::new(context, ids.iter().copied().collect());
         handler.files = Some(files.into_iter());
-        handler.operator = Some((SCHEME.into(), "test-bucket".into(), operator));
+        handler.operator = Some((SCHEME.parse()?, "test-bucket".into(), operator));
         Ok(handler)
     }
 
