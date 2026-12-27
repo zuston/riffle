@@ -133,7 +133,7 @@ impl Store for ObjectStore {
             }
             return Err(WorkerError::APP_HAS_BEEN_PURGED);
         };
-        ctx.app_stats.inc_object_storage(file.data_length as u64);
+        ctx.app_stats.inc_object(file.data_length as u64);
         catalog.publish(uid, file);
         Ok(())
     }
@@ -156,7 +156,7 @@ impl Store for ObjectStore {
         let mut deletes = stream::iter(partitions.into_iter().flatten())
             .map(|file| async move {
                 self.delete(&file.key).await?;
-                ctx.app_stats.dec_object_storage(file.data_length as u64);
+                ctx.app_stats.dec_object(file.data_length as u64);
                 Ok(())
             })
             .buffer_unordered(self.max_concurrency);
