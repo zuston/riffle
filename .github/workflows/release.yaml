@@ -157,7 +157,7 @@ jobs:
         uses: actions-rs/toolchain@v1
         with:
           profile: minimal
-          toolchain: nightly-2025-06-01
+          toolchain: 1.99.1
           override: true
 
       - name: Build
