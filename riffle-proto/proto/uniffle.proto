@@ -91,7 +91,7 @@ message GetLocalShuffleDataResponse {
 
 // One immutable object. Block offsets are relative to the start of this object.
 message RemoteFile {
-  string path = 1;       // Key relative to the worker's object storage root.
+  string path = 1;       // Full GCS URI, e.g. gs://bucket/prefix/app/1/2/id.rfl.
   int64 dataLength = 2;  // Also the start of the index.
   int64 indexLength = 3;
 }
@@ -192,10 +192,6 @@ message GetShuffleResultForMultiPartResponse {
   string retMsg = 2;
   bytes serializedBitmap = 3;
   repeated PartitionStats partitionStats = 4;
-  // Empty for workers without object storage. Credentials stay local to the reader.
-  string objectStorageRoot = 5;
-  // A partition can have both local files and remote objects on this worker.
-  optional bool localFileEnabled = 6;
 }
 
 message PartitionStats {
@@ -334,7 +330,6 @@ message ApplicationInfo {
   int64 hadoopFileNum = 6;
   int64 hadoopTotalSize = 7;
   int64 totalSize = 8;
-  int64 objectStorageSize = 9;
 }
 
 message ShuffleServerHeartBeatRequest {

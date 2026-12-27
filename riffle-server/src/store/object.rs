@@ -30,6 +30,7 @@ type PartitionId = i32;
 
 pub struct ObjectStore {
     operator: Operator,
+    uri_prefix: String,
     max_concurrency: usize,
     catalogs: DDashMap<ApplicationId, RemoteFileCatalog>,
 }
@@ -55,6 +56,8 @@ impl ObjectStore {
             .layer(TimeoutLayer::new().with_io_timeout(Duration::from_secs(conf.io_timeout_sec)))
             .finish();
         Self {
+            // OpenDAL normalizes its root to "/" or "/prefix/".
+            uri_prefix: format!("gs://{bucket}{}", operator.info().root()),
             operator,
             max_concurrency: conf.max_concurrency.clamp(1, MAX_CONCURRENCY),
             catalogs: Default::default(),
@@ -63,7 +66,7 @@ impl ObjectStore {
 
     pub(super) fn list_remote_files(&self, uid: &PartitionUId) -> Option<Vec<RemoteFile>> {
         let catalog = self.catalogs.get(&uid.app_id)?;
-        Some(catalog.list_files(uid))
+        Some(catalog.list_files(uid, &self.uri_prefix))
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -104,28 +107,28 @@ impl Store for ObjectStore {
 
         let uid = &ctx.uid;
         let format = self.as_format(blocks, 0)?;
-        let file = RemoteFile {
-            path: format!(
+        let file = StoredObject {
+            key: format!(
                 "{}/{}/{}/{}.rfl",
                 uid.app_id,
                 uid.shuffle_id,
                 uid.partition_id,
                 Uuid::new_v4()
             ),
-            data_length: format.len as i64,
-            index_length: format.index.len() as i64,
+            data_length: format.len,
+            index_length: format.index.len(),
         };
         // OpenDAL accepts a chain of Bytes, so the spill needs no contiguous
         // copy of the partition and no intermediate file.
         let mut chunks = format.data.always_bytes();
         chunks.push(format.index.freeze());
         self.operator
-            .write(&file.path, Buffer::from(chunks))
+            .write(&file.key, Buffer::from(chunks))
             .await
-            .with_context(|| format!("Failed to upload {}", file.path))?;
+            .with_context(|| format!("Failed to upload {}", file.key))?;
 
         let Some(catalog) = self.catalogs.get(&uid.app_id) else {
-            if let Err(err) = self.delete(&file.path).await {
+            if let Err(err) = self.delete(&file.key).await {
                 error!("{err:#}");
             }
             return Err(WorkerError::APP_HAS_BEEN_PURGED);
@@ -152,7 +155,7 @@ impl Store for ObjectStore {
         };
         let mut deletes = stream::iter(partitions.into_iter().flatten())
             .map(|file| async move {
-                self.delete(&file.path).await?;
+                self.delete(&file.key).await?;
                 ctx.app_stats.dec_object_storage(file.data_length as u64);
                 Ok(())
             })
@@ -188,27 +191,40 @@ impl Store for ObjectStore {
     }
 }
 
+struct StoredObject {
+    key: String,
+    data_length: usize,
+    index_length: usize,
+}
+
 #[derive(Default)]
 struct RemoteFileCatalog {
-    files: DDashMap<(ShuffleId, PartitionId), Vec<RemoteFile>>,
+    files: DDashMap<(ShuffleId, PartitionId), Vec<StoredObject>>,
 }
 
 impl RemoteFileCatalog {
-    fn publish(&self, uid: &PartitionUId, file: RemoteFile) {
+    fn publish(&self, uid: &PartitionUId, file: StoredObject) {
         self.files
             .entry((uid.shuffle_id, uid.partition_id))
             .or_default()
             .push(file);
     }
 
-    fn list_files(&self, uid: &PartitionUId) -> Vec<RemoteFile> {
-        self.files
-            .get(&(uid.shuffle_id, uid.partition_id))
-            .map(|files| files.clone())
-            .unwrap_or_default()
+    fn list_files(&self, uid: &PartitionUId, uri_prefix: &str) -> Vec<RemoteFile> {
+        let Some(files) = self.files.get(&(uid.shuffle_id, uid.partition_id)) else {
+            return vec![];
+        };
+        files
+            .iter()
+            .map(|file| RemoteFile {
+                path: format!("{uri_prefix}{}", file.key),
+                data_length: file.data_length as i64,
+                index_length: file.index_length as i64,
+            })
+            .collect()
     }
 
-    fn remove_shuffle(&self, shuffle_id: ShuffleId) -> Vec<Vec<RemoteFile>> {
+    fn remove_shuffle(&self, shuffle_id: ShuffleId) -> Vec<Vec<StoredObject>> {
         let mut partitions = Vec::new();
         self.files.retain(|(id, _), files| {
             if *id != shuffle_id {
@@ -220,7 +236,7 @@ impl RemoteFileCatalog {
         partitions
     }
 
-    fn into_partitions(self) -> Vec<Vec<RemoteFile>> {
+    fn into_partitions(self) -> Vec<Vec<StoredObject>> {
         self.files
             .into_inner()
             .into_iter()
@@ -238,12 +254,14 @@ mod tests {
     use crate::store::Block;
     use bytes::Bytes;
 
-    fn memory_store(app_id: &ApplicationId) -> Result<ObjectStore> {
-        let store = ObjectStore {
-            operator: Operator::new(services::Memory::default())?.finish(),
+    fn memory_store(app_id: &ApplicationId, root: &str) -> Result<ObjectStore> {
+        let mut store = ObjectStore::from(GcsStoreConfig {
+            root: root.to_owned(),
             max_concurrency: 2,
-            catalogs: Default::default(),
-        };
+            io_timeout_sec: 120,
+        });
+        // Exercise the GCS root handling but keep all object I/O in memory.
+        store.operator = Operator::new(services::Memory::default())?.finish();
         store.register_app(RegisterAppContext {
             app_id: app_id.to_string(),
             app_config_options: Default::default(),
@@ -265,7 +283,7 @@ mod tests {
     #[tokio::test]
     async fn read_spilled_blocks_by_index_and_purge_app() -> Result<()> {
         let app_id = ApplicationId::mock();
-        let store = memory_store(&app_id)?;
+        let store = memory_store(&app_id, "gs://test-bucket/shuffle/")?;
         let uid = PartitionUId::new(&app_id, 1, 2);
         let stats = AppStats::default();
         assert!(store.list_remote_files(&uid).unwrap().is_empty());
@@ -281,14 +299,17 @@ mod tests {
         let files = store.list_remote_files(&uid).unwrap();
         assert_eq!(files.len(), 1);
         let file = &files[0];
+        let key = file.path.strip_prefix("gs://test-bucket/shuffle/").unwrap();
+        assert!(key.starts_with(&format!("{app_id}/1/2/")));
+        assert!(key.ends_with(".rfl"));
         assert_eq!(file.data_length, 8);
         assert_eq!(file.index_length as usize, blocks.len() * INDEX_BLOCK_SIZE);
-        assert_eq!(stats.snapshot().object_storage_bytes, 8);
+        assert_eq!(stats.snapshot().object_bytes, 8);
 
         // Readers fetch the trailing index first, then the ranges it describes.
         let mut index = store
             .operator
-            .read_with(&file.path)
+            .read_with(key)
             .range(file.data_length as u64..)
             .await?
             .to_bytes();
@@ -306,7 +327,7 @@ mod tests {
             let start = entry.offset as u64;
             let data = store
                 .operator
-                .read_with(&file.path)
+                .read_with(key)
                 .range(start..start + entry.length as u64)
                 .await?;
             assert_eq!(data.to_bytes(), block.data);
@@ -318,15 +339,15 @@ mod tests {
             .purge(&PurgeDataContext::new(&reason, stats.clone()))
             .await?;
         assert!(store.list_remote_files(&uid).is_none());
-        assert!(!store.operator.exists(&file.path).await?);
-        assert_eq!(stats.snapshot().object_storage_bytes, 0);
+        assert!(!store.operator.exists(key).await?);
+        assert_eq!(stats.snapshot().object_bytes, 0);
         Ok(())
     }
 
     #[tokio::test]
     async fn purge_shuffle_only_deletes_its_own_spills() -> Result<()> {
         let app_id = ApplicationId::mock();
-        let store = memory_store(&app_id)?;
+        let store = memory_store(&app_id, "gs://test-bucket")?;
         let uid = PartitionUId::new(&app_id, 1, 0);
         let other = PartitionUId::new(&app_id, 2, 0);
         let stats = AppStats::default();
@@ -342,6 +363,8 @@ mod tests {
         let files = store.list_remote_files(&uid).unwrap();
         assert_eq!(files.len(), 2);
         assert_ne!(files[0].path, files[1].path);
+        let prefix = format!("gs://test-bucket/{app_id}/1/0/");
+        assert!(files.iter().all(|file| file.path.starts_with(&prefix)));
         let remaining = store.list_remote_files(&other).unwrap();
         assert_eq!(remaining.len(), 1);
 
@@ -351,11 +374,13 @@ mod tests {
             .await?;
         assert!(store.list_remote_files(&uid).unwrap().is_empty());
         for file in files {
-            assert!(!store.operator.exists(&file.path).await?);
+            let key = file.path.strip_prefix("gs://test-bucket/").unwrap();
+            assert!(!store.operator.exists(key).await?);
         }
         assert_eq!(store.list_remote_files(&other).unwrap(), remaining);
-        assert!(store.operator.exists(&remaining[0].path).await?);
-        assert_eq!(stats.snapshot().object_storage_bytes, 4);
+        let key = remaining[0].path.strip_prefix("gs://test-bucket/").unwrap();
+        assert!(store.operator.exists(key).await?);
+        assert_eq!(stats.snapshot().object_bytes, 4);
         Ok(())
     }
 }

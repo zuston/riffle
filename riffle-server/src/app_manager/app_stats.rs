@@ -27,7 +27,7 @@ pub struct AppStatsSnapshot {
     pub localfile_bytes: u64,
     pub hdfs_bytes: u64,
     #[serde(skip_serializing_if = "is_zero")]
-    pub object_storage_bytes: u64,
+    pub object_bytes: u64,
 }
 
 fn is_zero(bytes: &u64) -> bool {
@@ -93,7 +93,7 @@ impl AppStats {
             memory_bytes,
             localfile_bytes,
             hdfs_bytes,
-            object_storage_bytes,
+            object_bytes: object_storage_bytes,
         }
     }
 }
@@ -105,7 +105,8 @@ impl From<uniffle::ApplicationInfo> for AppStats {
             memory_bytes: AtomicU64::new(app_info.memory_size as u64),
             localfile_bytes: AtomicU64::new(app_info.local_total_size as u64),
             hdfs_bytes: AtomicU64::new(app_info.hadoop_total_size as u64),
-            object_storage_bytes: AtomicU64::new(app_info.object_storage_size as u64),
+            // Object storage usage is tracked only on the worker.
+            object_storage_bytes: AtomicU64::default(),
         });
         Self { inner }
     }

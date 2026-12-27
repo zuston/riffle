@@ -24,7 +24,6 @@ use crate::app_manager::request_context::{
 };
 use crate::app_manager::AppManagerRef;
 use crate::client_configs::ClientRssConf;
-use crate::config::StorageType;
 use crate::constant::StatusCode;
 use crate::error::WorkerError;
 use crate::grpc::protobuf::uniffle::shuffle_server_internal_server::ShuffleServerInternal;
@@ -848,11 +847,6 @@ impl ShuffleServer for DefaultShuffleServer {
         &self,
         request: Request<GetShuffleResultForMultiPartRequest>,
     ) -> Result<Response<GetShuffleResultForMultiPartResponse>, Status> {
-        let config = self.app_manager_ref.get_config();
-        let gcs = config
-            .gcs_store
-            .as_ref()
-            .filter(|_| config.store_type.contains_gcs());
         let req = request.into_inner();
         let raw_app_id = req.app_id;
         let app_id = ApplicationId::from(raw_app_id.as_str());
@@ -902,9 +896,6 @@ impl ShuffleServer for DefaultShuffleServer {
                 status: 0,
                 ret_msg: "".to_string(),
                 serialized_bitmap: shuffle_result.serialized_block_ids,
-                local_file_enabled: gcs
-                    .map(|_| StorageType::contains_localfile(&config.store_type)),
-                object_storage_root: gcs.map(|storage| storage.root.clone()).unwrap_or_default(),
                 partition_stats: shuffle_result
                     .partition_stats
                     .into_iter()
