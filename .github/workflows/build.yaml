@@ -77,9 +77,6 @@ jobs:
 
   s3-test:
     runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_PROFILE_TEST_INCREMENTAL: "false"
     steps:
       - uses: actions/checkout@v4
       - name: Install Protoc
@@ -88,8 +85,12 @@ jobs:
           version: "23.2"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: riffle-client/tests/s3
+      - name: Check S3 test formatting
+        run: cargo fmt --manifest-path riffle-client/tests/s3/Cargo.toml --check
       - name: Run S3 integration test with embedded RustFS
-        run: cargo test -p riffle-client --features rustfs-test --test s3_test --locked
+        run: cargo test --manifest-path riffle-client/tests/s3/Cargo.toml --locked --test s3_test
 
   io-uring-tests:
     runs-on: ubuntu-22.04

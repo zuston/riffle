@@ -1,4 +1,4 @@
-//! Run with `cargo test -p riffle-client --features rustfs-test --test s3_test`.
+//! Run with `cargo test --manifest-path riffle-client/tests/s3/Cargo.toml --locked --test s3_test`.
 //! RustFS, the coordinator, the worker and the client share this test process.
 
 use std::collections::HashMap;
