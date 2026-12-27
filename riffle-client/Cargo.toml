@@ -6,6 +6,11 @@ edition = "2021"
 [features]
 gcs = ["dep:opendal", "riffle-server/gcs"]
 s3 = ["dep:opendal", "riffle-server/s3"]
+rustfs-test = ["s3", "dep:rustfs", "dep:aws-sdk-s3"]
+
+[[test]]
+name = "s3_test"
+required-features = ["rustfs-test"]
 
 [dependencies]
 riffle-server = { workspace = true }
@@ -27,6 +32,10 @@ prost = { workspace = true }
 once_cell = { workspace = true }
 opendal = { workspace = true, optional = true }
 rand = { workspace = true }
+
+# Only the embedded S3 integration test needs a server and bucket administration.
+rustfs = { version = "=1.0.1", default-features = false, optional = true }
+aws-sdk-s3 = { version = "1.151", default-features = false, features = ["rt-tokio", "default-https-client"], optional = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }
