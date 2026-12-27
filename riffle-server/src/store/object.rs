@@ -26,6 +26,7 @@ use crate::config::{ObjectStoreConfig, StorageType};
 use crate::ddashmap::DDashMap;
 use crate::error::WorkerError;
 use crate::grpc::protobuf::uniffle::RemoteFile;
+use crate::metric::TOTAL_OBJECT_USED;
 use crate::store::spill::hierarchy_event_bus::MAX_CONCURRENCY;
 
 type ShuffleId = i32;
@@ -198,6 +199,7 @@ impl Store for ObjectStore {
             return Err(WorkerError::APP_HAS_BEEN_PURGED);
         };
         ctx.app_stats.inc_object(file.data_length as u64);
+        TOTAL_OBJECT_USED.inc_by(file.data_length as u64);
         catalog.publish(uid, file);
         Ok(())
     }
