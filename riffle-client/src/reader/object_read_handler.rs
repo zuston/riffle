@@ -64,7 +64,7 @@ impl<'a> ObjectReadHandler<'a> {
         .await
     }
 
-    fn init_files(
+    fn init(
         &mut self,
         listing: ListRemoteFileSetResponse,
         create: impl FnOnce(&ObjectUri) -> Result<Operator>,
@@ -205,7 +205,8 @@ impl ReadHandler for ObjectReadHandler<'_> {
             }
             if self.files.is_none() {
                 let listing = self.list_files().await?;
-                self.init_files(listing, |uri| {
+                self.init(listing, |uri| {
+                    // todo: dedicated timeout option
                     let operator = create_operator(uri, Duration::from_secs(120))?;
                     Ok(operator.layer(RetryLayer::new().with_jitter()))
                 })?;
@@ -283,7 +284,7 @@ mod tests {
             files: vec![file],
             ..Default::default()
         };
-        reader.init_files(listing, |_| Ok(operator))?;
+        reader.init(listing, |_| Ok(operator))?;
 
         let mut batch = reader.read().await?.context("missing batch")?;
         let record = batch.next_record().await?.context("missing record")?;
