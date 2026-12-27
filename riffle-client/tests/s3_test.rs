@@ -55,7 +55,7 @@ async fn memory_localfile_s3_test() -> Result<()> {
     env::set_var("AWS_EC2_METADATA_DISABLED", "true");
     env::remove_var("AWS_SESSION_TOKEN");
 
-    let s3 = aws_sdk_s3::Client::from_conf(
+    let direct_s3_client = aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::Config::builder()
             .behavior_version_latest()
             .endpoint_url(endpoint)
@@ -70,8 +70,8 @@ async fn memory_localfile_s3_test() -> Result<()> {
             result.context("serving S3 requests")?;
             bail!("S3 server stopped before the test finished")
         }
-        result = timeout(Duration::from_secs(45), write_read(&s3)) => {
-            result.context("MEMORY_LOCALFILE_S3 round trip timed out")?
+        result = timeout(Duration::from_secs(45), write_read(&direct_s3_client)) => {
+            result.context("MEMORY_LOCALFILE_S3 <write + read> timed out")?
         }
     }
 }
@@ -130,8 +130,12 @@ async fn start_cluster(local_path: String) -> Result<(Coordinator, Server)> {
     Ok((coordinator, server))
 }
 
-async fn write_read(s3: &aws_sdk_s3::Client) -> Result<()> {
-    s3.create_bucket().bucket(BUCKET).send().await?;
+async fn write_read(direct_s3_client: &aws_sdk_s3::Client) -> Result<()> {
+    direct_s3_client
+        .create_bucket()
+        .bucket(BUCKET)
+        .send()
+        .await?;
     let local_dir = tempfile::tempdir()?;
     let (coordinator, server) = start_cluster(local_dir.path().display().to_string()).await?;
     let quorum = format!("127.0.0.1:{}", coordinator.grpc_addr().port());
@@ -158,12 +162,12 @@ async fn write_read(s3: &aws_sdk_s3::Client) -> Result<()> {
             .await
     });
 
-    let result = write_and_read(endpoint, &manager, &server, s3).await;
+    let result = write_and_read(endpoint, &manager, &server, direct_s3_client).await;
     manager.close().await?;
     // App cleanup runs asynchronously after unregistration.
     let local_app_dir = local_dir.path().join(APP_ID);
     while local_app_dir.try_exists()?
-        || !s3
+        || !direct_s3_client
             .list_objects_v2()
             .bucket(BUCKET)
             .send()
@@ -184,7 +188,7 @@ async fn write_and_read(
     endpoint: Endpoint,
     manager: &ShuffleManager,
     server: &Server,
-    s3: &aws_sdk_s3::Client,
+    s3_client: &aws_sdk_s3::Client,
 ) -> Result<()> {
     // Keep the spills on opposite sides of the S3 threshold after LZ4 compression.
     // The same partition has one local spill, two S3 objects and an in-memory tail.
@@ -226,7 +230,7 @@ async fn write_and_read(
             && stats.object_bytes > 2 * S3_SPILL_BYTES,
         "expected data in memory, on local disk and in S3: {stats:?}"
     );
-    let files = s3
+    let files = s3_client
         .list_objects_v2()
         .bucket(BUCKET)
         .prefix(format!("shuffle/{APP_ID}/"))
