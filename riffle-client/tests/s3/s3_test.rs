@@ -80,7 +80,7 @@ async fn with_rustfs(address: String) -> Result<()> {
             .force_path_style(true)
             .build(),
     );
-    let result = timeout(Duration::from_secs(45), round_trip(&s3)).await;
+    let result = timeout(Duration::from_secs(45), write_read(&s3)).await;
     drop(s3);
     server.shutdown().await;
     result.context("MEMORY_LOCALFILE_S3 round trip timed out")?
@@ -124,7 +124,7 @@ async fn start_cluster(local_path: String) -> Result<(Coordinator, Server)> {
     Ok((coordinator, server))
 }
 
-async fn round_trip(s3: &aws_sdk_s3::Client) -> Result<()> {
+async fn write_read(s3: &aws_sdk_s3::Client) -> Result<()> {
     s3.create_bucket().bucket(BUCKET).send().await?;
     let local_dir = tempfile::tempdir()?;
     let (coordinator, server) = start_cluster(local_dir.path().display().to_string()).await?;
