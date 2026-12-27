@@ -5525,6 +5525,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "once_cell",
+ "opendal",
  "prost 0.14.4",
  "rand 0.8.5",
  "riffle-coordinator",

@@ -3,6 +3,9 @@ name = "riffle-client"
 version = "0.30.0"
 edition = "2021"
 
+[features]
+gcs = ["dep:opendal", "riffle-server/gcs"]
+
 [dependencies]
 riffle-server = { workspace = true }
 riffle-coordinator = { path = "../riffle-coordinator", default-features = false }
@@ -21,6 +24,7 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 prost = { workspace = true }
 once_cell = { workspace = true }
+opendal = { workspace = true, optional = true, features = ["services-gcs"] }
 rand = { workspace = true }
 
 [build-dependencies]

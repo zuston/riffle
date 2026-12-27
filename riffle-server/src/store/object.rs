@@ -29,6 +29,21 @@ use crate::store::spill::hierarchy_event_bus::MAX_CONCURRENCY;
 type ShuffleId = i32;
 type PartitionId = i32;
 
+/// Build a GCS operator with the same authentication and emulator settings on both ends.
+pub fn gcs_operator(bucket: &str, prefix: &str, io_timeout: Duration) -> Result<Operator> {
+    let mut builder = services::Gcs::default().bucket(bucket).root(prefix);
+    if let Ok(host) = std::env::var("STORAGE_EMULATOR_HOST") {
+        builder = builder
+            .endpoint(host.trim_end_matches('/'))
+            .disable_config_load()
+            .disable_vm_metadata()
+            .allow_anonymous();
+    }
+    Ok(Operator::new(builder)?
+        .layer(TimeoutLayer::new().with_io_timeout(io_timeout))
+        .finish())
+}
+
 pub struct ObjectStore {
     operator: Operator,
     uri_prefix: String,
@@ -46,18 +61,8 @@ impl ObjectStore {
             .strip_prefix("gs://")
             .expect("gcs_store.root must be gs://bucket[/prefix]");
         let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
-        let mut builder = services::Gcs::default().bucket(bucket).root(prefix);
-        if let Ok(host) = std::env::var("STORAGE_EMULATOR_HOST") {
-            builder = builder
-                .endpoint(host.trim_end_matches('/'))
-                .disable_config_load()
-                .disable_vm_metadata()
-                .allow_anonymous();
-        }
-        let operator = Operator::new(builder)
-            .expect("Failed to initialize GCS storage")
-            .layer(TimeoutLayer::new().with_io_timeout(Duration::from_secs(conf.io_timeout_sec)))
-            .finish();
+        let operator = gcs_operator(bucket, prefix, Duration::from_secs(conf.io_timeout_sec))
+            .expect("Failed to initialize GCS storage");
         Self {
             // OpenDAL normalizes its root to "/" or "/prefix/".
             uri_prefix: format!("gs://{bucket}{}", operator.info().root()),
@@ -179,7 +184,9 @@ impl Store for ObjectStore {
         &self,
         _: ReadingIndexViewContext,
     ) -> Result<ResponseDataIndex, WorkerError> {
-        Err(anyhow!("Object indexes are read directly from object storage").into())
+        // In MEMORY_GCS the local index probe reaches this store. There are no
+        // local blocks, so the reader can proceed to listRemoteFileSet.
+        Ok(ResponseDataIndex::Local(Default::default()))
     }
 
     async fn get_data(&self, _: ReadingViewContext) -> Result<ResponseData, WorkerError> {
@@ -312,6 +319,14 @@ mod tests {
         assert_eq!(file.data_length, 8);
         assert_eq!(file.index_length as usize, blocks.len() * INDEX_BLOCK_SIZE);
         assert_eq!(stats.snapshot().object_bytes, 8);
+
+        let ResponseDataIndex::Local(local) = store
+            .get_index(ReadingIndexViewContext {
+                partition_id: uid.clone(),
+            })
+            .await?;
+        assert_eq!(local.data_file_len, 0);
+        assert_eq!(local.index_data.len(), 0);
 
         // Readers fetch the trailing index first, then the ranges it describes.
         let mut index = store

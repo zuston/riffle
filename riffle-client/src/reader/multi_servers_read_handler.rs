@@ -6,6 +6,8 @@ use super::buffer::ReadBatch;
 use super::hybrid_read_handler::HybridReadHandler;
 use super::localfile_read_handler::LocalfileReadHandler;
 use super::memory_read_handler::MemoryReadHandler;
+#[cfg(feature = "gcs")]
+use super::object_read_handler::ObjectReadHandler;
 use super::read_handler::{PartitionReadContext, ReadHandler};
 use crate::rpc_client::{ServerConnOptions, ServerCoonPool};
 use crate::{CompressionCodec, Endpoint, PartitionId, ShuffleHandle};
@@ -91,6 +93,11 @@ impl ReadHandler for MultiServersReadHandler<'_> {
             let handlers: Vec<Box<dyn ReadHandler + '_>> = vec![
                 Box::new(MemoryReadHandler::new(context.clone(), &expected_block_ids)),
                 Box::new(LocalfileReadHandler::new(
+                    context.clone(),
+                    expected_block_ids.clone(),
+                )),
+                #[cfg(feature = "gcs")]
+                Box::new(ObjectReadHandler::new(
                     context.clone(),
                     expected_block_ids.clone(),
                 )),
