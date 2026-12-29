@@ -2,7 +2,6 @@ mod api;
 mod clients;
 mod controller;
 mod executor;
-mod observed;
 mod observer;
 mod planner;
 mod reconciler;

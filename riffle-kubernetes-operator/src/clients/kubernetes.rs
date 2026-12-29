@@ -1,11 +1,4 @@
-mod ownership;
-mod pod;
-mod revision;
-mod workers;
-
-use ownership::ControllerOwnership;
-use pod::PodScheduling;
-
+//! Kubernetes I/O, conditional writes and conversion to workload and Pod observations.
 use std::fmt::Debug;
 
 use anyhow::{Context, Result, ensure};
@@ -18,16 +11,19 @@ use k8s_openapi::{
 };
 use kube::{
     Api, Client, Resource, ResourceExt,
-    api::{ListParams, Patch, PatchParams, PostParams},
-    core::{ApiResource, DynamicObject, GroupVersionKind, NamespaceResourceScope, Selector},
+    api::{DeleteParams, ListParams, Patch, PatchParams, PostParams},
+    core::{
+        ApiResource, DynamicObject, GroupVersionKind, NamespaceResourceScope, Selector,
+        params::Preconditions,
+    },
     runtime::{Controller, watcher},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    api::{ClusterMeta, Component, DesiredCluster},
-    observed::kubernetes::CoordinatorWorkload,
+    api::{ClusterMeta, Component, DesiredCluster, REVISION},
+    observer::{CoordinatorWorkload, WorkerPod, WorkerPods, WorkerRevision},
     resources,
     status::ClusterStatus,
 };
@@ -162,6 +158,41 @@ impl<'a> ClusterResourceClient<'a> {
         })
     }
 
+    pub async fn worker_pods(&self, revisions: &[WorkerRevision]) -> Result<WorkerPods> {
+        let pods = self.list_pods(Component::Worker).await?;
+        Ok(WorkerPods::new(
+            pods.into_iter()
+                .filter_map(|pod| project_worker_pod(pod, revisions).transpose())
+                .collect::<Result<_>>()?,
+        ))
+    }
+
+    fn read_revision(&self, set: &StatefulSet) -> Result<WorkerRevision> {
+        let meta = self.meta;
+        ensure!(
+            set.is_controlled_by(&meta.uid),
+            "foreign Worker StatefulSet"
+        );
+        let revision = project_revision(set)?;
+        ensure!(
+            revision.name == resources::worker_set_name(&meta.name, revision.number),
+            "unexpected name for Worker revision {}",
+            revision.number
+        );
+        Ok(revision)
+    }
+
+    pub async fn worker_revisions(&self) -> Result<Vec<WorkerRevision>> {
+        let selector = self.selector(Component::Worker);
+        self.api::<StatefulSet>()
+            .list(&selector)
+            .await?
+            .items
+            .iter()
+            .map(|set| self.read_revision(set))
+            .collect()
+    }
+
     pub async fn ensure_shared(&self, spec: &DesiredCluster) -> Result<()> {
         let config = resources::config_map(self.meta, spec)?;
         let services = resources::services(self.meta, spec.coordinator.replicas);
@@ -199,6 +230,106 @@ impl<'a> ClusterResourceClient<'a> {
         Ok(())
     }
 
+    pub async fn ensure_revision(
+        &self,
+        spec: &DesiredCluster,
+        number: u32,
+        expected: Option<&WorkerRevision>,
+    ) -> Result<WorkerRevision> {
+        let desired = resources::worker_set(self.meta, spec, number)?;
+        let live = self
+            .ensure(desired, |live, desired| {
+                let Some(live) = live else {
+                    ensure!(
+                        expected.is_none(),
+                        "Worker revision disappeared before apply"
+                    );
+                    return Ok(());
+                };
+                check_replicas(live, desired)?;
+                let current = project_revision(live)?;
+                ensure!(
+                    Some(&current) == expected && current.image == worker_image(desired)?,
+                    "refusing to replace a Worker revision or image in place"
+                );
+                Ok(())
+            })
+            .await?;
+        let revision = self.read_revision(&live)?;
+        ensure!(
+            revision.number == number
+                && revision.replicas == spec.worker.replicas
+                && revision.image == spec.worker.component.image
+                && !revision.terminating
+                && expected.is_none_or(|prior| prior.uid == revision.uid),
+            "unexpected Worker revision after apply"
+        );
+        Ok(revision)
+    }
+
+    async fn checked_version(&self, expected: &WorkerRevision) -> Result<String> {
+        let live = self.api::<StatefulSet>().get(&expected.name).await?;
+        ensure!(
+            !expected.terminating && self.read_revision(&live)? == *expected,
+            "Worker revision changed during cleanup"
+        );
+        live.resource_version()
+            .context("missing StatefulSet resource version")
+    }
+
+    pub async fn retire(
+        &self,
+        source: &WorkerRevision,
+        target: &WorkerRevision,
+        fingerprint: &str,
+    ) -> Result<()> {
+        let version = self.checked_version(source).await?;
+        self.checked_version(target).await?;
+        self.check_parent(|spec, status| {
+            ensure!(
+                source.uid != target.uid
+                    && status.can_retire(source, target, fingerprint)
+                    && spec.worker.component.image == target.image,
+                "upgrade cleanup intent changed"
+            );
+            Ok(())
+        })
+        .await?;
+        let mut params = DeleteParams::foreground();
+        params.preconditions = Some(Preconditions {
+            uid: Some(source.uid.clone()),
+            resource_version: Some(version),
+        });
+        self.api::<StatefulSet>()
+            .delete(&source.name, &params)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn shrink(
+        &self,
+        live: &WorkerRevision,
+        replicas: i32,
+        fingerprint: &str,
+    ) -> Result<()> {
+        let version = self.checked_version(live).await?;
+        self.check_parent(|spec, status| {
+            ensure!(
+                (1..live.replicas).contains(&replicas)
+                    && spec.worker.replicas == replicas
+                    && status.can_shrink(live, replicas, fingerprint),
+                "scale-down cleanup intent changed"
+            );
+            Ok(())
+        })
+        .await?;
+        let patch =
+            json!({"metadata": {"resourceVersion": version}, "spec": {"replicas": replicas}});
+        self.api::<StatefulSet>()
+            .patch(&live.name, &PatchParams::default(), &Patch::Merge(patch))
+            .await?;
+        Ok(())
+    }
     /// A 404 must lead to CREATE. An upsert here could adopt a concurrent creator's resource.
     async fn ensure<T>(
         &self,
@@ -274,4 +405,145 @@ fn check_replicas(live: &StatefulSet, desired: &StatefulSet) -> Result<()> {
         "only verified scale-down may reduce a StatefulSet"
     );
     Ok(())
+}
+
+trait ControllerOwnership {
+    fn is_controlled_by(&self, uid: &str) -> bool;
+}
+
+impl<T: Resource> ControllerOwnership for T {
+    fn is_controlled_by(&self, uid: &str) -> bool {
+        self.owner_references()
+            .iter()
+            .any(|owner| owner.controller == Some(true) && owner.uid == uid)
+    }
+}
+
+fn worker_image(set: &StatefulSet) -> Result<&str> {
+    set.spec
+        .template
+        .spec
+        .as_ref()
+        .and_then(|pod| pod.containers.iter().find(|c| c.name == "worker"))
+        .and_then(|container| container.image.as_deref())
+        .context("missing Worker image")
+}
+
+fn project_revision(set: &StatefulSet) -> Result<WorkerRevision> {
+    let number = set
+        .labels()
+        .get(REVISION)
+        .context("missing Worker revision")?
+        .parse()?;
+    ensure!(number > 0, "invalid Worker revision");
+    ensure!(
+        set.spec
+            .ordinals
+            .as_ref()
+            .is_none_or(|o| o.start.unwrap_or_default() == 0),
+        "expected zero-based Worker ordinals"
+    );
+    Ok(WorkerRevision {
+        name: set.name_any(),
+        uid: set.uid().context("missing Worker StatefulSet UID")?,
+        number,
+        image: worker_image(set)?.to_owned(),
+        replicas: set.spec.replicas.unwrap_or(1),
+        terminating: set.metadata.deletion_timestamp.is_some(),
+    })
+}
+
+trait PodScheduling {
+    fn scheduling_failure(&self) -> Option<String>;
+}
+
+impl PodScheduling for Pod {
+    fn scheduling_failure(&self) -> Option<String> {
+        self.status
+            .as_ref()?
+            .conditions
+            .iter()
+            .flatten()
+            .find(|condition| {
+                condition.type_ == "PodScheduled"
+                    && condition.status == "False"
+                    && condition.reason.as_deref() == Some("Unschedulable")
+            })
+            .and_then(|condition| condition.message.clone())
+    }
+}
+
+/// Ignore unrelated Pods, but fail closed if a managed identity is ambiguous.
+fn project_worker_pod(pod: Pod, revisions: &[WorkerRevision]) -> Result<Option<WorkerPod>> {
+    let Some(owner) = pod
+        .owner_references()
+        .iter()
+        .find(|r| r.controller == Some(true))
+    else {
+        return Ok(None);
+    };
+    let Some(revision) = revisions.iter().find(|r| r.uid == owner.uid) else {
+        return Ok(None);
+    };
+    ensure!(
+        owner.kind == "StatefulSet" && owner.name == revision.name,
+        "unexpected Worker owner"
+    );
+    let name = pod.name_any();
+    let ordinal: i32 = name
+        .strip_prefix(&revision.name)
+        .and_then(|suffix| suffix.strip_prefix('-'))
+        .and_then(|digits| digits.parse().ok())
+        .with_context(|| format!("invalid Worker ordinal in {name}"))?;
+    ensure!(
+        ordinal >= 0 && name == format!("{}-{ordinal}", revision.name),
+        "noncanonical Worker name {name}"
+    );
+    let terminating = pod.metadata.deletion_timestamp.is_some();
+    let ready_ip = pod
+        .status
+        .as_ref()
+        .filter(|status| {
+            !terminating
+                && status
+                    .conditions
+                    .iter()
+                    .flatten()
+                    .any(|c| c.type_ == "Ready" && c.status == "True")
+        })
+        .and_then(|status| status.pod_ip.as_deref()?.parse().ok());
+    let restarts = pod
+        .status
+        .iter()
+        .flat_map(|status| status.container_statuses.iter().flatten())
+        .map(|c| i64::from(c.restart_count))
+        .sum();
+    Ok(Some(WorkerPod {
+        revision_uid: revision.uid.clone(),
+        ordinal,
+        uid: pod.uid().context("missing Worker UID")?,
+        terminating,
+        ready_ip,
+        restarts,
+        never_started: never_started(&pod),
+        scheduling_failure: pod.scheduling_failure(),
+    }))
+}
+
+fn never_started(pod: &Pod) -> bool {
+    let Some(status) = &pod.status else {
+        return false;
+    };
+    if pod.metadata.deletion_timestamp.is_some() || status.phase.as_deref() != Some("Pending") {
+        return false;
+    }
+    let containers = status.container_statuses.as_deref().unwrap_or_default();
+    (status.pod_ip.is_none() && containers.is_empty())
+        || containers.iter().any(|c| {
+            c.name == "worker"
+                && c.container_id.is_none()
+                && c.restart_count == 0
+                && c.state.as_ref().is_some_and(|s| s.waiting.is_some())
+                && c.last_state.as_ref().is_none_or(|s| s.terminated.is_none())
+        })
 }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::{
     api::ClusterMeta,
-    observed::kubernetes::WorkerRevision,
+    observer::WorkerRevision,
     planner::{ClusterHealth, Reason, ReconcileProgress, ReconcileResult},
 };
 

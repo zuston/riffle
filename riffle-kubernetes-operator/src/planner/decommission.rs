@@ -1,19 +1,17 @@
-use std::collections::BTreeMap;
-
+//! Shared exclusion, decommissioning and quiet-period checks for both removal paths.
+use super::{
+    Action, RiffleProbe, WorkerCommand, WorkerGroups, WorkerPlanner, WorkerUpdates,
+    worker::OutgoingWorkers,
+};
+use crate::{
+    api::DecommissionSettings,
+    observer::{Observations, WorkerState, WorkerStatus},
+};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-use super::{OutgoingWorkers, WorkerCommand, WorkerGroups, WorkerUpdates};
-use crate::{
-    api::DecommissionSettings,
-    observed::{
-        ObservationTime,
-        riffle::{RiffleClusterObservation, WorkerState, WorkerStatus},
-    },
-    planner::Action,
-};
+use std::collections::BTreeMap;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
@@ -41,6 +39,35 @@ pub struct DecommissionProgress {
     #[serde(default)]
     decommissioned_workers: usize,
     remaining_app_registrations: Option<u64>,
+}
+
+impl WorkerPlanner<'_> {
+    /// Blue-green upgrades and scale-down require the same evidence for removal.
+    pub(super) fn plan_decommission(
+        &mut self,
+        progress: &mut DecommissionProgress,
+        fleet: &WorkerGroups,
+        settings: &DecommissionSettings,
+        cleanup: impl FnOnce(String) -> Action,
+    ) -> Result<Option<RiffleProbe>> {
+        let outgoing = &fleet.outgoing;
+        let Some(report) = self.coordinators.outgoing_workers(outgoing.keys().copied()) else {
+            progress.wait(
+                Phase::Switching,
+                "Waiting for fresh outgoing Worker heartbeats",
+            );
+            return Ok(None);
+        };
+        let riffle = &self.observed.riffle;
+        if !outgoing.is_empty() && riffle.decommission_statuses.is_none() {
+            return Ok(Some(RiffleProbe::Details(
+                outgoing.keys().copied().collect(),
+            )));
+        }
+        let action = progress.advance(fleet, settings, report, self.observed, cleanup)?;
+        self.actions.push(action);
+        Ok(None)
+    }
 }
 
 impl WorkerStatus {
@@ -77,16 +104,16 @@ impl DecommissionProgress {
         now - *self.stable_since.get_or_insert(now) >= period
     }
 
-    /// Blue-green upgrades and scale-down require the same evidence for removal.
-    pub fn advance(
+    fn advance(
         &mut self,
         fleet: &WorkerGroups,
         settings: &DecommissionSettings,
         report: OutgoingWorkers,
-        riffle: &RiffleClusterObservation,
-        time: ObservationTime,
+        observed: &Observations,
         cleanup: impl FnOnce(String) -> Action,
     ) -> Result<Action> {
+        let time = observed.time;
+        let riffle = &observed.riffle;
         use Phase::{Cleaning, Decommissioning, Switching};
         let outgoing = &fleet.outgoing;
         let empty = BTreeMap::new();

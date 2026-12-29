@@ -8,10 +8,10 @@ use crate::{
     api::{ClusterMeta, DesiredCluster},
     clients::{ClusterResourceClient, RiffleAdminClient},
     executor::Executor,
-    observed::{
-        ObservationTime, Observations, kubernetes::WorkerRevision, riffle::RiffleClusterObservation,
+    observer::{
+        KubernetesObserver, ObservationTime, Observations, RiffleClusterObservation,
+        RiffleObserver, WorkerRevision,
     },
-    observer::{KubernetesObserver, RiffleObserver},
     planner::{ClusterPlanner, Next, ReconcileProgress, ReconcileResult, RiffleProbe},
 };
 

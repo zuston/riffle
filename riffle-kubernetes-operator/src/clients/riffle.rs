@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::{
     api::{COORDINATOR_HTTP_PORT, URPC_PORT, WORKER_HTTP_PORT, WORKER_PORT},
-    observed::riffle::{
+    observer::{
         CoordinatorRegistrations, CoordinatorReport, RegistrationFacts, WorkerState, WorkerStatus,
     },
     planner::WorkerCommand,

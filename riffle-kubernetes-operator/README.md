@@ -21,7 +21,7 @@ flowchart LR
 
 The [controller](src/controller.rs) watches `riffle.io/v1alpha1` resources in its
 own namespace. On creation, resume, spec changes and every 5 seconds it
-validates the [spec](src/api/cluster.rs), reconciles the [child resources](src/resources)
+validates the [spec](src/api.rs), reconciles the [child resources](src/resources)
 and reports health in `status`. Spark sends no shuffle data through the operator.
 
 For a cluster named `demo`, startup works as follows.
@@ -221,7 +221,7 @@ riffle_kubectl apply -f analytics.yaml
 | Worker memory | The shuffle pool uses 70% of the memory limit by default, falling back to the request (default `256Mi`). Here each pool is about 2.8 GiB. Both request and limit, when set, must exceed the pool. Use either `memoryCapacityRatio` or a fixed `memoryCapacity: 128M`. |
 | [Native configuration](deploy/config.yaml) | Put nested Riffle TOML settings under each component's `config` using native snake_case keys. Check them against the selected binary. ConfigMaps are readable as plain text, so omit secrets. |
 
-The [CRD](deploy/crd.yaml) and [spec validation](src/api/worker.rs) reject overrides of
+The [CRD](deploy/crd.yaml) and [spec validation](src/api.rs) reject overrides of
 `grpc_port` and `http_port` in either component. Worker configuration also
 protects `urpc_port`, `coordinator_quorum`, `store_type`, `memory_store.capacity`,
 `localfile_store.data_paths`, `localfile_store.launch_purge_enable`,
@@ -475,7 +475,7 @@ riffle_kubectl get rifflecluster "$CLUSTER" -o json | jq '.status | {replicas, s
 
 The operator first records Pods 1 and 2 in `status.scaleDown.workersToRemove`.
 It verifies that each Coordinator can assign work to the retained group, then
-excludes and [decommissions](src/planner/worker/decommission.rs) both outgoing Workers. The
+excludes and [decommissions](src/planner/decommission.rs) both outgoing Workers. The
 StatefulSet keeps three replicas during this process. The operator records
 `Cleaning`, repeats the checks and re-reads the cluster and Pod identities
 before lowering the StatefulSet size. Worker 0 keeps its identity.
@@ -591,11 +591,11 @@ The [controller](src/controller.rs) validates the desired spec and decodes
 [ClusterReconciler](src/reconciler.rs) drives one pass.
 
 1. The two [observers](src/observer.rs) read separate sources.
-   [KubernetesObservation](src/observed/kubernetes.rs) describes the Coordinator
-   workload, Worker revisions and Pods. [RiffleClusterObservation](src/observed/riffle.rs)
+   [KubernetesObservation](src/observer.rs) describes the Coordinator
+   workload, Worker revisions and Pods. [RiffleClusterObservation](src/observer.rs)
    holds Coordinator registrations, Worker states and decommissioning details.
-   [Observations](src/observed/mod.rs) pairs them with the sampling time for this pass.
-2. [ClusterPlanner](src/planner.rs) compares the desired replica count with the
+   [Observations](src/observer.rs) pairs them with the sampling time for this pass.
+2. [ClusterPlanner](src/planner/mod.rs) compares the desired replica count with the
    configured StatefulSet count. It matches ready Pods in the target revision to
    registrations by IP and requests any missing Worker probes before returning a plan.
    The planner needs no client or system clock. Every pass checks retained Workers again.
@@ -606,9 +606,12 @@ The [controller](src/controller.rs) validates the desired spec and decodes
 | Change | Planned behavior |
 | --- | --- |
 | Cold start | Ensure shared resources and Coordinator readiness before creating the first Worker revision. |
-| Same size | Maintain the revision and [activate](src/planner/worker/activation.rs) ready Workers as needed. |
-| More replicas | [ScaleUp](src/planner/worker/operation.rs) records the current and target counts. |
-| Fewer replicas | [ScaleDown](src/planner/worker/scale_down.rs) records the selected ordinals before decommissioning Workers. |
-| Different image | [Upgrade](src/planner/worker/upgrade.rs) provisions a replacement, switches traffic and retires the source. |
+| Same size | Maintain the revision and [activate](src/planner/worker.rs) ready Workers as needed. |
+| More replicas | [ScaleUp](src/planner/scale_up.rs) records the current and target counts. |
+| Fewer replicas | [ScaleDown](src/planner/scale_down.rs) records the selected ordinals before decommissioning Workers. |
+| Different image | [Upgrade](src/planner/upgrade.rs) provisions a replacement, switches traffic and retires the source. |
 
-Both removal paths share [decommissioning checks](src/planner/worker/decommission.rs).
+Start at the `match operation` in [ClusterPlanner::plan](src/planner/mod.rs).
+The scale-down and upgrade modules each handle grouping, recovery and completion.
+Both paths share [activation](src/planner/worker.rs) and
+[decommissioning checks](src/planner/decommission.rs).

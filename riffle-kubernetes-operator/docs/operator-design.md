@@ -4,15 +4,15 @@
 
 ## 1. 从一次缩容看职责边界
 
-假设用户把 `demo` 的 Worker 数从 3 改成 1。即使此刻只有 1 个 Pod Ready，StatefulSet 仍配置了 3 个副本，缩容仍需要排空。规划器分别接收以下输入。
+假设用户把 `demo` 的 Worker 数从 3 改成 1。规划器根据 StatefulSet 配置的副本数判断缩容方向，再逐个核对 Pod 身份和就绪状态。规划器分别接收以下输入。
 
 | 输入 | 来源 | 本例 |
 | --- | --- | --- |
-| [DesiredCluster](../src/api/cluster.rs) | 校验后的 CR spec | 目标为 1，镜像不变。 |
-| [KubernetesObservation](../src/observed/kubernetes.rs) | Kubernetes API | 版本 1 配置了 3 个副本。Pod 序号为 0、1、2，只有 0 号 Ready。 |
-| [RiffleClusterObservation](../src/observed/riffle.rs) | Coordinator 和 Worker HTTP 接口 | Coordinator 可能仍登记了 3 个 Worker。保留的 0 号能否继续接单，需要单独探测。 |
-| [ObservationTime](../src/observed/mod.rs) | Operator 时钟 | 提供本轮采样时间和当前进程的首次采样时间，供超时和静默期检查使用。 |
-| [ReconcileProgress](../src/planner/result.rs) | 从上轮 status 解码的操作进度 | 首轮为空，后续记录缩容目标、阶段及排空证据。 |
+| [DesiredCluster](../src/api.rs) | 校验后的 CR spec | 目标为 1，镜像不变。 |
+| [KubernetesObservation](../src/observer.rs) | Kubernetes API | 版本 1 配置了 3 个副本。Pod 序号为 0、1、2，三个 Pod 均已 Ready。 |
+| [RiffleClusterObservation](../src/observer.rs) | Coordinator 和 Worker HTTP 接口 | Coordinator 可能仍登记了 3 个 Worker。保留的 0 号能否继续接单，需要单独探测。 |
+| [ObservationTime](../src/observer.rs) | Operator 时钟 | 提供本轮采样时间和当前进程的首次采样时间，供超时和静默期检查使用。 |
+| [ReconcileProgress](../src/planner/mod.rs) | 从上轮 status 解码的操作进度 | 首轮为空，后续记录缩容目标、阶段及排空证据。 |
 
 首轮计划只维护共享资源和 Coordinator，记录待下线序号并等待。下一轮确认 0 号可接单后，才能让 1、2 号停止接单。只有排空、静默期和持久化检查均通过，计划才会包含 `Shrink`。
 
@@ -35,7 +35,7 @@ flowchart TD
     C -->|有差异才写 status| CR
 ```
 
-[ClusterReconciler](../src/reconciler.rs) 负责驱动上图中的循环。规划器的三个参数为期望、[本轮观测](../src/observed/mod.rs)和进度。两种观测并列存放，补读只能更新 Riffle 数据。拿到完整计划后才执行写入，每轮最多执行一份计划。
+[ClusterReconciler](../src/reconciler.rs) 负责驱动上图中的循环。规划器的三个参数为期望、[本轮观测](../src/observer.rs)和进度。两种观测并列存放，补读只能更新 Riffle 数据。拿到完整计划后才执行写入，每轮最多执行一份计划。
 
 ## 2. 文件和依赖边界
 
@@ -44,9 +44,9 @@ flowchart TD
 | [Controller](../src/controller.rs)、[Status](../src/status.rs) | 校验 CR 身份和 spec，处理事件、重试和去重。负责 CR JSON 与带类型的进度和结果之间的转换。 |
 | [KubernetesObserver](../src/observer.rs) | 只持有 Kubernetes 资源客户端，采集工作负载、Pod 及调度事实。 |
 | [RiffleObserver](../src/observer.rs) | 只持有 Riffle 管理客户端，按地址采集注册表、服务状态和排空详情。 |
-| [Observations](../src/observed/mod.rs) | 在本轮内组合两份独立观测与时间。模型不持有 CR、SDK 对象或客户端。 |
-| [ClusterPlanner](../src/planner.rs) | 同步函数，输入全由调用方提供。返回补读请求或有序的 `ReconcilePlan`。执行后由 `finish` 解释回执并生成 `ReconcileResult`。 |
-| [WorkerOperation](../src/planner/worker/operation.rs)、[WorkerPlanner](../src/planner/worker.rs) | 选择版本和扩缩容方向，检查激活、恢复、切换、排空及清理条件。 |
+| [Observations](../src/observer.rs) | 在本轮内组合两份独立观测与时间。模型不持有 CR、SDK 对象或客户端。 |
+| [ClusterPlanner](../src/planner/mod.rs) | 同步函数，输入全由调用方提供。返回补读请求或有序的 `ReconcilePlan`。执行后由 `finish` 解释回执并生成 `ReconcileResult`。 |
+| [WorkerPlanner](../src/planner/mod.rs) | 按场景生成动作。[扩容](../src/planner/scale_up.rs)和[日常维护](../src/planner/worker.rs)共用激活逻辑。[缩容和取消](../src/planner/scale_down.rs)、[升级和回滚](../src/planner/upgrade.rs)共用[下线检查](../src/planner/decommission.rs)。 |
 | [Executor](../src/executor.rs) | 只解释计划列出的动作。写入前检查前置条件，变化时放弃当前写入。 |
 | [Kubernetes 客户端](../src/clients/kubernetes.rs)、[Riffle 客户端](../src/clients/riffle.rs)、[资源渲染](../src/resources/mod.rs) | 封装 SDK、HTTP、归属和版本检查、命名及清单生成。 |
 
@@ -63,19 +63,19 @@ flowchart TD
 
 ### 4.1 Kubernetes 资源观测
 
-[KubernetesObservation](../src/observed/kubernetes.rs) 回答集群部署了哪些实例、哪些实例已就绪。CR 的 spec 提供期望，status 提供可恢复的进度，两者均由控制器单独解码。
+[KubernetesObservation](../src/observer.rs) 回答集群部署了哪些实例、哪些实例已就绪。CR 的 spec 提供期望，status 提供可恢复的进度，两者均由控制器单独解码。
 
 | 字段 | 来源和含义 |
 | --- | --- |
 | `coordinator` | `CoordinatorWorkload` 记录 Coordinator StatefulSet 的 Ready 副本数。未达到期望时，按归属查找 Pod 调度失败原因。 |
-| `worker_revisions` | [版本转换](../src/clients/kubernetes/revision.rs) 从每个 Worker StatefulSet 提取 `WorkerRevision`，包含版本号、UID、名称、镜像、配置副本数和删除标记。 |
-| `worker_pods` | [Pod 转换](../src/clients/kubernetes/pod.rs) 核对控制器 UID、种类和名称，提取 `WorkerPod` 的版本 UID、序号、实例 UID、就绪 IP、重启次数、启动历史和调度结果。 |
+| `worker_revisions` | [版本转换](../src/clients/kubernetes.rs) 从每个 Worker StatefulSet 提取 `WorkerRevision`，包含版本号、UID、名称、镜像、配置副本数和删除标记。 |
+| `worker_pods` | [Pod 转换](../src/clients/kubernetes.rs) 核对控制器 UID、种类和名称，提取 `WorkerPod` 的版本 UID、序号、实例 UID、就绪 IP、重启次数、启动历史和调度结果。 |
 
 无关 Pod 不进入清单。已知版本下的异常名称、缺失 UID，或当前 CR 仍管理旧版 Coordinator Deployment，都会阻塞本轮写入。只有 Ready、未删除且 IP 可解析的 Worker 才有就绪 IP。Kubernetes 观测不推断 Worker 是否注册或可接单。
 
 ### 4.2 Riffle 服务观测
 
-[RiffleClusterObservation](../src/observed/riffle.rs) 保存服务报告的事实。采集入口接收 Coordinator 地址或 Worker IP，无需访问 Pod、StatefulSet 或 CR。
+[RiffleClusterObservation](../src/observer.rs) 保存服务报告的事实。采集入口接收 Coordinator 地址或 Worker IP，无需访问 Pod、StatefulSet 或 CR。
 
 | 字段 | 来源和含义 |
 | --- | --- |
@@ -85,7 +85,7 @@ flowchart TD
 
 ### 4.3 规划器如何对照两类事实
 
-[版本选择](../src/planner/worker/operation.rs) 对照 `spec.worker.replicas` 与 `WorkerRevision.replicas` 选择扩缩容方向。[Pod 分组](../src/planner/worker/inventory.rs) 依据版本身份和序号确定保留组、下线组与恢复组。只有规划器会将这些实例与服务观测关联。
+[版本选择](../src/planner/mod.rs) 对照 `spec.worker.replicas` 与 `WorkerRevision.replicas` 选择扩缩容方向。[缩容](../src/planner/scale_down.rs)按 Pod 序号分组，[升级](../src/planner/upgrade.rs)按版本身份分组。两者都用 `WorkerGroups` 表示保留、下线、恢复和可跳过的实例。只有规划器会将这些实例与服务观测关联。
 
 [worker_health](../src/planner/worker.rs) 先选出目标版本中已就绪的 Pod，再按 IP 查各个 Coordinator 的注册表。以下三种情况都假设期望副本数和 StatefulSet 配置副本数为 2，镜像不变，且没有进行中的操作。
 
@@ -95,7 +95,7 @@ flowchart TD
 | 2 个 Ready Pod，Coordinator Pod 也 Ready | 所有 Coordinator 的注册表请求都失败，Worker 自报正常 | 保持 2 个副本，报告 `CoordinatorUnavailable`。 |
 | 1 个 Ready Pod，另 1 个未就绪 | 注册表仍列出两个 IP | 保持 2 个副本，只计 1 个匹配注册，报告 `WaitingForWorkers`。 |
 
-[Coordinator 判定逻辑](../src/planner/worker/coordinator.rs) 根据期望配置检查排他标签和心跳。心跳允许的最大年龄为 15 秒和 3 倍 Worker 心跳间隔中的较大值。展示注册数时取各 Coordinator 单独统计的最大值。下线需要全部 Coordinator 的报告，不能拼接多个不完整的注册表来批准下线。
+[Coordinator 判定逻辑](../src/planner/worker.rs) 根据期望配置检查排他标签和心跳。心跳允许的最大年龄为 15 秒和 3 倍 Worker 心跳间隔中的较大值。展示注册数时取各 Coordinator 单独统计的最大值。下线需要全部 Coordinator 的报告，不能拼接多个不完整的注册表来批准下线。
 
 ### 4.4 本轮的读取与执行顺序
 
@@ -123,17 +123,23 @@ flowchart TD
 
 同时调整镜像和副本数、升级时引入第三个镜像、版本身份不一致等冲突会阻止本轮推进。Coordinator 镜像和副本数受 CRD 不可变规则约束。
 
-### 5.2 Worker 操作分阶段计划
+### 5.2 按业务场景读代码
 
-| 阶段 | 决策 | 下一步 |
+从 [ClusterPlanner::plan](../src/planner/mod.rs) 中的 `match operation` 进入对应场景。每轮先安排共享资源和 Coordinator 的维护，再由选中的场景追加 Worker 动作。需要补读时，规划器只返回 `Next::Observe`，本轮已列出的动作暂不执行。
+
+| 场景 | 入口 | 关键决策 |
 | --- | --- | --- |
-| `prepare` | 检查首次记录、清理完成、超时和 Pod 归属，计算 `WorkerGroups` | 等待、完成，或返回保留、待下线、需恢复和可跳过的集合。 |
-| [activation_updates](../src/planner/worker/activation.rs) | 根据本轮状态决定激活或取消下线 | 将指令加入计划。探测失败时仍可激活已确认需要激活的实例，但不能继续排空。 |
-| `after_activation` | 检查保留组或新组能否接单，核对待下线组心跳 | 普通启动和扩容在此结束。通过检查的缩容与升级才能查询排空详情。 |
-| `decommission` | 结合 Worker 详情和 Coordinator 报告，检查排空与静默时间 | 返回 `Wait`、`Update`、`Shrink` 或 `Retire`。 |
-| `finish` | 把执行结果、当前阶段和健康指标合并 | 生成 `ReconcileResult`，由控制器判断是否更新 status。 |
+| 首次启动 | [plan_start](../src/planner/mod.rs) | 等 Coordinator 就绪，再创建第一个 Worker 版本。 |
+| 日常维护 | [plan_maintain](../src/planner/worker.rs) | 维护当前版本，调用 `activate_ready` 激活已就绪的实例。 |
+| 扩容 | [plan_scale_up](../src/planner/scale_up.rs) | 增加当前版本的副本数。本轮只处理已就绪的实例，新增 Pod 在后续调谐中激活。 |
+| 缩容与取消 | [plan_scale_down](../src/planner/scale_down.rs) | 恢复或记录下线序号，检查保留组能否接单。取消时恢复曾被排除的实例，正常缩容时等待允许执行 `Shrink`。 |
+| 升级与回滚 | [begin_upgrade、plan_upgrade](../src/planner/upgrade.rs) | 创建新版本，按目标镜像决定两组角色。确认目标组可以独立接单后，才允许排空源组并执行 `Retire`。 |
 
-同一轮补读时，只查询尚未采集状态的实例。下一轮重新探测，即使实例身份没有变化，也能发现 Worker 已停止服务。激活指令返回成功后，仍需等下一轮观测确认服务已恢复。
+[plan_activation](../src/planner/worker.rs) 只请求尚未采集的保留组状态。即使部分探测失败，仍可激活已确认需要激活的实例，但不能继续排空。激活后需要等下一轮观测确认服务已恢复。
+
+[plan_decommission](../src/planner/decommission.rs) 核对所有 Coordinator 的下线组心跳，再按需补读 Worker 详情。`DecommissionProgress::advance` 负责停接、排空、静默期和清理确认。缩容和升级各自提供最终的清理动作。
+
+[ReconcilePlan::finish](../src/planner/mod.rs) 根据执行回执生成健康状态和下一轮进度。缩容与升级各自在本场景的 `finish` 中处理命令失败和恢复阶段。
 
 ### 5.3 执行层能做哪些写入
 
@@ -152,7 +158,7 @@ Riffle 的管理协议使用 HTTP GET 发送 `/admin?update_state=...`。虽然 
 
 ### 5.4 Worker 数据卷
 
-每个 Worker Pod 最多挂载一个数据卷。[Pod 模板](../src/resources/pod.rs)和 [Worker 配置](../src/resources/configmap.rs)共用路径 `/data/riffle`。存储方式在创建集群时确定。
+每个 Worker Pod 最多挂载一个数据卷。[Pod 模板](../src/resources/statefulset.rs)和 [Worker 配置](../src/resources/configmap.rs)共用路径 `/data/riffle`。存储方式在创建集群时确定。
 
 | `spec.worker.storage` | `spec.worker.ephemeralVolume` | 每个 Worker 的数据卷 |
 | --- | --- | --- |
@@ -195,7 +201,7 @@ Riffle 的管理协议使用 HTTP GET 发送 `/admin?update_state=...`。虽然 
 4. **Cleaning** 在后续调谐中复核两组版本及 CR 后，删除源 StatefulSet，等待删除完成。目标版本继续服务，Coordinator 地址保持不变。
 5. **回滚** 在清理开始前将镜像改回原镜像。规划器交换源和目标，优先恢复原版本，确认其可用后再排空替代版本。只允许跳过有证据表明 Worker 容器从未启动的 Pending Pod，例如镜像拉取失败且没有重启或终止记录的 Pod。
 
-缩容与升级都通过 [DecommissionProgress](../src/planner/worker/decommission.rs) 判断排空。两者不同的部分是保留组的可用性要求、下线对象的选择和最后的 K8s 操作。
+缩容与升级都通过 [DecommissionProgress](../src/planner/decommission.rs) 判断排空。两者不同的部分是保留组的可用性要求、下线对象的选择和最后的 K8s 操作。
 
 ## 7. 删除前为什么必须再读一次
 
@@ -230,7 +236,7 @@ sequenceDiagram
     end
 ```
 
-[ClusterResourceClient](../src/clients/kubernetes/workers.rs) 先验证 StatefulSet 所有权、UID、版本、镜像、副本数和删除标记。再检查 CR 的 UID、generation、删除标记及本次操作对应的 status。缩容要求目标副本数与原计划匹配。升级要求源与目标 UID 不同、两组身份匹配且目标镜像仍是用户期望的镜像。
+[ClusterResourceClient](../src/clients/kubernetes.rs) 先验证 StatefulSet 所有权、UID、版本、镜像、副本数和删除标记。再检查 CR 的 UID、generation、删除标记及本次操作对应的 status。缩容要求目标副本数与原计划匹配。升级要求源与目标 UID 不同、两组身份匹配且目标镜像仍是用户期望的镜像。
 
 ### 7.3 写入使用独立的并发保护
 
@@ -274,12 +280,12 @@ riffle_kubectl get sts,pods -l "app.kubernetes.io/instance=$CLUSTER" -L riffle.i
 
 | 改动位置 | 应验证的行为 |
 | --- | --- |
-| [Pod 转换](../src/clients/kubernetes/pod.rs) | Ready 与删除标记、UID、重启次数、从未启动的判定。 |
-| [Worker 存储](../src/resources/pod.rs) | 检查三种存储模式下的数据卷、挂载路径和 Worker TOML 一致，拒绝无效容量和冲突配置。 |
-| [集群规划](../src/planner.rs) | 固定一种观测，只改变另一种，直接检查动作、补读范围和健康结果。 |
-| [注册判定](../src/planner/worker/coordinator.rs) | 对同一份注册表应用不同的心跳与标签配置，验证报告缺失时禁止清理。 |
-| [缩容](../src/planner/worker/scale_down.rs) 和 [升级](../src/planner/worker/upgrade.rs) | 用指定采样时间和执行回执回放多轮 status，验证取消、回滚、静默期重置、超时和故障恢复。 |
-| [Kubernetes API](../src/clients/kubernetes/workers.rs) | 核对 PATCH 请求、`resourceVersion`、身份变化和清理凭据。 |
+| [Pod 转换](../src/clients/kubernetes.rs) | Ready 与删除标记、UID、重启次数、从未启动的判定。 |
+| [Worker 存储](../src/resources/statefulset.rs) | 检查三种存储模式下的数据卷、挂载路径和 Worker TOML 一致，拒绝无效容量和冲突配置。 |
+| [集群规划](../src/planner/mod.rs) | 固定一种观测，只改变另一种，直接检查动作、补读范围和健康结果。 |
+| [注册判定](../src/planner/worker.rs) | 对同一份注册表应用不同的心跳与标签配置，验证报告缺失时禁止清理。 |
+| [缩容](../src/planner/scale_down.rs) 和 [升级](../src/planner/upgrade.rs) | 用指定采样时间和执行回执回放多轮 status，验证取消、回滚、静默期重置、超时和故障恢复。 |
+| [Kubernetes API](../src/clients/kubernetes.rs) | 核对 PATCH 请求、`resourceVersion`、身份变化和清理凭据。 |
 | [HTTP 协议](../src/clients/riffle.rs) | 检查 ID 与端口校验、命令参数、响应确认和部分 Coordinator 故障。 |
 | 独立 K8s 集群 | 验证扩容、缩容时原副本保留到排空完成、升级双组共存、清理与回滚后的实际 StatefulSet 和 Pod UID。 |
 
