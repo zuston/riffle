@@ -24,9 +24,6 @@ spec:
         - {name: Coordinators, type: string, jsonPath: .status.display.coordinators}
         - {name: Workers, type: string, jsonPath: .status.display.workers}
         - {name: Registered, type: string, jsonPath: .status.display.registered}
-        - {name: Revision, type: integer, jsonPath: .status.worker.currentRevision}
-        - {name: Target, type: integer, jsonPath: .status.worker.targetRevision}
-        - {name: Direction, type: string, jsonPath: .status.upgrade.direction}
         - {name: Upgrade, type: string, jsonPath: .status.upgrade.phase}
         - {name: Decommissioned, type: integer, jsonPath: .status.upgrade.decommissionedWorkers}
         - {name: ScaleDown, type: string, jsonPath: .status.scaleDown.phase}
@@ -42,32 +39,14 @@ spec:
                 !has(oldSelf.status) || !has(oldSelf.status.upgrade) ||
                 (self.spec.worker.replicas == oldSelf.spec.worker.replicas &&
                 (self.spec.worker.image == oldSelf.spec.worker.image ||
-                self.spec.worker.image == oldSelf.status.upgrade.fromImage ||
-                (has(oldSelf.status.upgrade.toImage) && self.spec.worker.image == oldSelf.status.upgrade.toImage)) &&
-                (oldSelf.status.upgrade.phase != 'Cleaning' || self.spec.worker == oldSelf.spec.worker))
-              message: Keep the Worker count fixed and use one of the two active images. Wait for cleanup before changing Workers.
-            # A second edit can arrive after reducing replicas but before the operator
-            # records scaleDown. The last observed Pod count also covers that interval.
+                (oldSelf.status.upgrade.phase != 'Cleaning' &&
+                self.spec.worker.image == oldSelf.status.upgrade.fromImage)))
+              message: During an upgrade keep the current Worker count and image or revert to the previous image.
             - rule: >-
-                (self.spec.worker.replicas == oldSelf.spec.worker.replicas &&
-                (!has(oldSelf.status) || (!has(oldSelf.status.scaleDown) &&
-                (has(oldSelf.status.upgrade) || !has(oldSelf.status.replicas) ||
-                oldSelf.status.replicas <= oldSelf.spec.worker.replicas)))) ||
-                (self.spec.worker.image == oldSelf.spec.worker.image &&
-                self.spec.worker.config == oldSelf.spec.worker.config &&
-                self.spec.worker.resources == oldSelf.spec.worker.resources &&
-                self.spec.worker.storage == oldSelf.spec.worker.storage &&
-                self.spec.worker.nodeSelector == oldSelf.spec.worker.nodeSelector &&
-                self.spec.worker.tolerations == oldSelf.spec.worker.tolerations &&
-                self.spec.worker.podAntiAffinity == oldSelf.spec.worker.podAntiAffinity &&
-                self.spec.worker.topologySpreadConstraints == oldSelf.spec.worker.topologySpreadConstraints &&
-                has(self.spec.worker.memoryCapacity) == has(oldSelf.spec.worker.memoryCapacity) &&
-                (!has(self.spec.worker.memoryCapacity) || self.spec.worker.memoryCapacity == oldSelf.spec.worker.memoryCapacity) &&
-                has(self.spec.worker.memoryCapacityRatio) == has(oldSelf.spec.worker.memoryCapacityRatio) &&
-                (!has(self.spec.worker.memoryCapacityRatio) || self.spec.worker.memoryCapacityRatio == oldSelf.spec.worker.memoryCapacityRatio) &&
-                has(self.spec.worker.disks) == has(oldSelf.spec.worker.disks) &&
-                (!has(self.spec.worker.disks) || self.spec.worker.disks == oldSelf.spec.worker.disks))
-              message: Change Worker runtime settings separately from scaling and wait for scale-down to finish.
+                self.spec.worker.image == oldSelf.spec.worker.image ||
+                !has(oldSelf.status) || (!has(oldSelf.status.scaleDown) &&
+                (!has(oldSelf.status.replicas) || oldSelf.status.replicas <= oldSelf.spec.worker.replicas))
+              message: Wait for Worker scale-down to finish before changing the image.
             - rule: >-
                 !has(oldSelf.status) || !has(oldSelf.status.scaleDown) ||
                 oldSelf.status.scaleDown.phase != 'Cleaning' ||
@@ -89,7 +68,10 @@ spec:
                       type: string
                       minLength: 1
                       pattern: '^\S+$'
-                      description: Changing the riffle-coordinator image starts a rolling update.
+                      description: Image containing riffle-coordinator.
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: The Coordinator image is immutable.
                     replicas:
                       description: Default to two independent coordinators. Use one for single-node development.
                       type: integer
@@ -110,12 +92,16 @@ spec:
                       x-kubernetes-validations:
                         - rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
                           message: Use valid Kubernetes label keys.
+                        - &immutableScheduling
+                          rule: self == oldSelf
+                          message: Scheduling settings are immutable. Create a new cluster to change them.
                     tolerations: &tolerations
                       description: Taints this component may tolerate on selected nodes.
                       type: array
                       maxItems: 64
                       default: []
                       x-kubernetes-list-type: atomic
+                      x-kubernetes-validations: [*immutableScheduling]
                       items:
                         type: object
                         properties:
@@ -141,6 +127,7 @@ spec:
                       type: string
                       enum: [disabled, preferred, required]
                       default: required
+                      x-kubernetes-validations: [*immutableScheduling]
                     topologySpreadConstraints: &topologySpreadConstraints
                       description: Spread matching Pods of this component and cluster across eligible topology domains.
                       type: array
@@ -148,6 +135,7 @@ spec:
                       default: []
                       x-kubernetes-list-type: map
                       x-kubernetes-list-map-keys: [topologyKey, whenUnsatisfiable]
+                      x-kubernetes-validations: [*immutableScheduling]
                       items:
                         type: object
                         required: [topologyKey]
@@ -169,6 +157,8 @@ spec:
                       type: object
                       default: {requests: {}, limits: {}}
                       x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Resources are immutable. Create a new cluster to change them.
                         - rule: >-
                             !has(self.requests.cpu) || !has(self.limits.cpu) ||
                             !isQuantity(string(self.requests.cpu)) || !isQuantity(string(self.limits.cpu)) ||
@@ -202,10 +192,13 @@ spec:
                                   message: Use a memory quantity of at least one byte.
                         limits: *computeQuantities
                     config:
-                      description: Native Coordinator TOML settings. Changes start a rolling update. Omit secrets.
+                      description: Native coordinator TOML settings as nested YAML. Omit secrets.
                       type: object
                       default: {}
                       x-kubernetes-preserve-unknown-fields: true
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Coordinator config is immutable. Create a new cluster to change it.
                       # CEL skips explicit null. For each reserved key also reject the
                       # case where it is present but has no non-null value.
                       not:
@@ -221,31 +214,20 @@ spec:
                             - rule: "false"
                               message: This field is protected by the operator.
                         http_port: *protectedPort
-                monitoring:
-                  type: object
-                  properties:
-                    podMonitor:
-                      description: Manage one namespaced PodMonitor for all live Worker revisions.
-                      type: object
-                      properties:
-                        enabled: {type: boolean, default: false}
-                        interval:
-                          type: string
-                          default: 20s
-                          pattern: '^[1-9][0-9]{0,3}(ms|s|m|h|d)$'
-                        labels:
-                          description: Metadata labels for matching the Prometheus podMonitorSelector.
-                          type: object
-                          additionalProperties: *labelValue
-                          x-kubernetes-validations:
-                            - rule: "self.all(k, !format.qualifiedName().validate(k).hasValue())"
-                              message: Use valid Kubernetes label keys.
                 worker:
                   type: object
                   required: [image, replicas]
+                  # Let the operator reject unknown Worker options before applying storage defaults.
+                  x-kubernetes-preserve-unknown-fields: true
                   x-kubernetes-validations:
+                    - rule: "self.image == oldSelf.image || self.replicas == oldSelf.replicas"
+                      message: Change the Worker image and replica count separately.
                     - rule: "!(has(self.memoryCapacity) && has(self.memoryCapacityRatio))"
                       message: memoryCapacity and memoryCapacityRatio are mutually exclusive.
+                    - rule: >-
+                        has(self.memoryCapacity) == has(oldSelf.memoryCapacity) &&
+                        has(self.memoryCapacityRatio) == has(oldSelf.memoryCapacityRatio)
+                      message: Worker memory settings are immutable.
                     - rule: >-
                         has(self.memoryCapacity) ||
                         !has(self.resources.requests.memory) || !has(self.resources.limits.memory) ||
@@ -270,15 +252,18 @@ spec:
                       message: Worker resources.limits.memory must exceed memoryCapacity.
                     - rule: "!has(self.config.localfile_store) || self.storage == 'MEMORY_LOCALFILE'"
                       message: Worker config.localfile_store requires MEMORY_LOCALFILE storage.
-                    - rule: "!has(self.disks) || self.storage == 'MEMORY_LOCALFILE'"
-                      message: Worker disks require MEMORY_LOCALFILE storage.
+                    - rule: "!has(self.ephemeralVolume) || self.storage == 'MEMORY_LOCALFILE'"
+                      message: Worker ephemeralVolume requires MEMORY_LOCALFILE storage.
+                    - rule: >-
+                        has(self.ephemeralVolume) == has(oldSelf.ephemeralVolume) &&
+                        (!has(self.ephemeralVolume) || self.ephemeralVolume == oldSelf.ephemeralVolume)
+                      message: Worker ephemeralVolume is immutable. Create a new cluster to change storage.
                   properties:
                     image:
                       type: string
                       minLength: 1
                       pattern: '^\S+$'
                       description: Changing the image starts a blue-green upgrade of all Workers.
-                    revisionHistoryLimit: {type: integer, minimum: 1, maximum: 100}
                     upgrade:
                       type: object
                       default: {}
@@ -290,9 +275,6 @@ spec:
                           default: 30min
                         decommissionTimeout: {<<: *duration, default: 1d}
                         decommissionStablePeriod: {<<: *duration, default: 1min}
-                        rollbackWindow:
-                          type: string
-                          pattern: '^(0s|[1-9][0-9]{0,7}(ms|s|min|h|d))$'
                     scaleDown:
                       description: Graceful Worker scale-down policy. A timeout pauses removal.
                       type: object
@@ -308,10 +290,13 @@ spec:
                     topologySpreadConstraints: *topologySpreadConstraints
                     resources: *computeResources
                     config:
-                      description: Native Worker TOML settings. Changes start a blue-green upgrade. Omit secrets.
+                      description: Native worker TOML settings as nested YAML. Omit secrets.
                       type: object
                       default: {}
                       x-kubernetes-preserve-unknown-fields: true
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Worker config is immutable. Create a new cluster to change it.
                       not:
                         anyOf:
                           - {required: [grpc_port], properties: {grpc_port: {not: {}}}}
@@ -374,12 +359,11 @@ spec:
                           type: object
                           x-kubernetes-preserve-unknown-fields: true
                         urpc_config: *table
-                        metrics: *table
                     replicas:
                       type: integer
                       minimum: 1
                       maximum: 1000
-                      description: Desired Worker count. Lowering it decommissions Workers with the highest ordinals first.
+                      description: When the count decreases, the operator decommissions Workers with the highest ordinals before removing them.
                     memoryCapacityRatio:
                       description: Fraction of the per-worker memory limit used for shuffle storage. Defaults to 0.7. Without a limit, uses the request (default 256Mi).
                       type: number
@@ -387,62 +371,45 @@ spec:
                       exclusiveMinimum: true
                       maximum: 1
                       exclusiveMaximum: true
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Worker memoryCapacityRatio is immutable.
                     memoryCapacity:
                       description: Fixed Riffle storage capacity instead of ratio sizing. Omit to enable memoryCapacityRatio.
                       type: string
                       pattern: '^[1-9][0-9]{0,4}[MG]$'
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: Worker memory is immutable.
                     storage:
+                      description: MEMORY uses no data volume. MEMORY_LOCALFILE uses emptyDir unless ephemeralVolume is specified.
                       type: string
                       enum: [MEMORY, MEMORY_LOCALFILE]
                       default: MEMORY_LOCALFILE
-                    disks:
-                      description: Ordered Worker volumes. Omit for emptyDir. Each ephemeral entry requests a new PVC per Pod.
-                      type: array
-                      minItems: 1
-                      maxItems: 32
-                      x-kubernetes-list-type: atomic
                       x-kubernetes-validations:
-                        - rule: "self.all(d, !has(d.path) || self.exists_one(other, has(other.path) && other.path == d.path))"
-                          message: Worker hostPath directories must be unique.
-                      items:
-                        type: object
-                        required: [type]
-                        x-kubernetes-validations:
-                          - rule: "self.type != 'hostPath' || (has(self.path) && !has(self.storageClassName) && !has(self.size))"
-                            message: hostPath requires path and forbids storageClassName and size.
-                          - rule: "self.type != 'ephemeral' || (!has(self.path) && has(self.storageClassName) && has(self.size))"
-                            message: ephemeral requires storageClassName and size and forbids path.
-                        properties:
-                          type:
-                            type: string
-                            enum: [hostPath, ephemeral]
-                          path:
-                            type: string
-                            maxLength: 256
-                            pattern: '^(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$'
-                          storageClassName:
-                            type: string
-                            maxLength: 253
-                            pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
-                          size:
-                            type: string
-                            maxLength: 64
-                            description: Positive Kubernetes storage quantity per Worker Pod, e.g. 10Gi or 1Ti.
-                            x-kubernetes-validations:
-                              - rule: "isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))"
-                                message: Volume size must be a positive Kubernetes quantity.
+                        - rule: self == oldSelf
+                          message: Worker storage is immutable.
+                    ephemeralVolume:
+                      description: Request one generic ephemeral PVC per Worker Pod at /data/riffle.
+                      type: object
+                      required: [storageClassName, size]
+                      properties:
+                        storageClassName:
+                          type: string
+                          maxLength: 253
+                          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                        size:
+                          type: string
+                          maxLength: 64
+                          description: Positive Kubernetes storage quantity per Worker Pod, e.g. 10Gi or 1Ti.
+                          x-kubernetes-validations:
+                            - rule: "isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))"
+                              message: Volume size must be a positive Kubernetes quantity.
             status:
               type: object
               properties:
                 observedGeneration: {type: integer, format: int64}
                 phase: {type: string}
-                worker:
-                  type: object
-                  properties:
-                    currentRevision: {type: integer, format: int64}
-                    lastAllocatedRevision: {type: integer, format: int64}
-                    targetRevision: {type: integer, format: int64}
-                    targetHash: {type: string}
                 scaleDown:
                   type: object
                   required: [phase, fromReplicas, toReplicas, workerUid, lowestOrdinal, workersToRemove, startedAt]
@@ -468,11 +435,6 @@ spec:
                   required: [fromImage, phase]
                   x-kubernetes-preserve-unknown-fields: true
                   properties:
-                    direction: {type: string}
-                    fromRevision: {type: integer, format: int64}
-                    toRevision: {type: integer, format: int64}
-                    fromHash: {type: string}
-                    toHash: {type: string}
                     fromImage: {type: string}
                     toImage: {type: string}
                     phase: {type: string}

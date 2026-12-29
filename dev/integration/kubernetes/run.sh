@@ -47,7 +47,7 @@ build_image() (
 base_hash=$(shasum -a 256 dev/integration/Dockerfile.base | cut -d' ' -f1)
 base=${RIFFLE_INTEGRATION_BASE_IMAGE:-ghcr.io/zuston/riffle-integration-base:integration-amd64-$base_hash}
 build_image -f "$operator/Dockerfile.riffle" -t riffle-kind:ci .
-build_image -f "$operator/Dockerfile" -t riffle-operator-kind:ci .
+build_image -f "$operator/Dockerfile" -t riffle-operator-kind:ci "$operator"
 build_image -f "$test_dir/Dockerfile" -t riffle-spark-kind:ci \
     --build-arg INTEGRATION_BASE_IMAGE="$base" dev/integration
 

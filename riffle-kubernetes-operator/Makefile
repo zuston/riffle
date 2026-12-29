@@ -3,10 +3,9 @@ NAMESPACE := riffle-system
 export KUBECONFIG := $(CURDIR)/.local/kubeconfig
 KUBECTL := kubectl --context=$(PROFILE) --namespace=$(NAMESPACE)
 MINIKUBE := minikube -p $(PROFILE)
-PYTHON := .venv/bin/python
 
 .NOTPARALLEL:
-.PHONY: up start images runtime operator install reload demo hostpath ephemeral status dev lint test stop
+.PHONY: up start images runtime operator install reload demo ephemeral status build lint check stop
 
 up: start images install demo
 
@@ -29,7 +28,7 @@ runtime:
 	$(MINIKUBE) image load --daemon --overwrite riffle-dev:local
 
 operator:
-	docker build -t riffle-operator:local -f Dockerfile ..
+	docker build -t riffle-operator:local .
 	$(MINIKUBE) image load --daemon --overwrite riffle-operator:local
 
 install:
@@ -49,16 +48,6 @@ demo:
 	fi
 	$(KUBECTL) wait --for=condition=Ready rifflecluster/demo --timeout=180s
 
-hostpath:
-	@set -eu; for node in $$($(KUBECTL) get nodes -o jsonpath='{.items[*].metadata.name}'); do \
-	$(MINIKUBE) ssh --node="$$node" -- 'set -eu; for root in /data1/riffle /data2/riffle; do \
-	    test ! -L "$$root"; \
-	    if [ ! -e "$$root" ]; then sudo install -d -m 0700 -o 65532 -g 65532 "$$root"; fi; \
-	    sudo setpriv --reuid=65532 --regid=65532 --clear-groups test -w "$$root"; \
-	done'; done
-	$(KUBECTL) apply -f deploy/hostpath.yaml
-	$(KUBECTL) wait --for=condition=Ready rifflecluster/disk-demo --timeout=180s
-
 ephemeral:
 	$(KUBECTL) apply -f deploy/ephemeral.yaml
 	$(KUBECTL) wait --for=condition=Ready rifflecluster/volume-demo --timeout=180s
@@ -67,20 +56,14 @@ ephemeral:
 status:
 	$(KUBECTL) get riffleclusters,pods,services
 
-dev:
-	uv venv --allow-existing --python 3.13 .venv
-	uv pip install --python $(PYTHON) -r requirements-dev.txt
-	$(PYTHON) -m grpc_tools.protoc -I../riffle-proto/proto --python_out=. --grpc_python_out=. \
-		--pyi_out=. --plugin=protoc-gen-mypy_grpc=.venv/bin/protoc-gen-mypy_grpc \
-		--mypy_grpc_out=. uniffle.proto
+build:
+	cargo build --locked
 
-lint: dev
-	.venv/bin/ruff check .
-	.venv/bin/ruff format --check .
-	.venv/bin/ty check --python .venv
+lint:
+	cargo fmt --all --check
+	cargo clippy --locked --all-targets -- -D warnings
 
-test: lint
-	$(PYTHON) -m unittest discover -s tests -v
+check: lint build
 
 stop:
 	$(MINIKUBE) stop

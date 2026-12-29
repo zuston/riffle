@@ -14,9 +14,6 @@ rules:
   - apiGroups: [riffle.io]
     resources: [riffleclusters/status]
     verbs: [get, patch]
-  - apiGroups: [monitoring.coreos.com]
-    resources: [podmonitors]
-    verbs: [get, create, patch, delete]
   - apiGroups: [apps]
     # Detect Deployment-based clusters before changing their configuration.
     resources: [deployments]
@@ -24,15 +21,9 @@ rules:
   - apiGroups: [apps]
     resources: [statefulsets]
     verbs: [get, list, create, patch, delete]
-  - apiGroups: [apps]
-    resources: [controllerrevisions]
-    verbs: [get, list, create, delete]
   - apiGroups: [""]
-    resources: [services]
+    resources: [services, configmaps]
     verbs: [get, create, patch]
-  - apiGroups: [""]
-    resources: [configmaps]
-    verbs: [get, list, create, patch, delete]
   - apiGroups: [""]
     resources: [pods]
     verbs: [list]
@@ -66,17 +57,15 @@ spec:
       serviceAccountName: riffle-operator
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: operator
           image: riffle-operator:local
           imagePullPolicy: IfNotPresent
-          args: ["--namespace", "$(POD_NAMESPACE)", "--liveness", "http://0.0.0.0:8080/healthz"]
           env:
-            # Only dedicated shuffle directories may be exposed to Worker Pods.
-            - {name: RIFFLE_HOST_PATHS, value: "/data1/riffle,/data2/riffle,/data3/riffle"}
-            # Kopf uses getpass.getuser() when creating its operator identity.
-            - {name: USER, value: riffle-operator}
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef: {fieldPath: metadata.namespace}

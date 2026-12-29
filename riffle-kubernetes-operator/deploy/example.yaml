@@ -7,8 +7,8 @@ spec:
   # set coordinator.replicas to 1. Use all status.coordinatorEndpoints for clients.
   coordinator:
     image: riffle-dev:local
+  # The default MEMORY_LOCALFILE mode uses one emptyDir per Worker Pod.
   worker:
     image: riffle-dev:local
     replicas: 2
     memoryCapacityRatio: 0.7
-    storage: MEMORY_LOCALFILE
