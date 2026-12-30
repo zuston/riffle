@@ -13,14 +13,22 @@ pub struct PartitionFile {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct FileStats {
-    pub data_len: u64,
-    pub index_len: u64,
+    data_len: u64,
+    index_len: u64,
 }
 
 impl FileStats {
     pub fn merge(&mut self, delta: &FileStats) {
         self.data_len += delta.data_len;
         self.index_len += delta.index_len;
+    }
+
+    pub fn get_data_len(&self) -> u64 {
+        self.data_len
+    }
+
+    pub fn get_index_len(&self) -> u64 {
+        self.index_len
     }
 }
 
@@ -63,10 +71,6 @@ impl PartitionFile {
         self.inner.storage_id
     }
 
-    pub fn data_len(&self) -> u64 {
-        self.inner.file_stats.lock().data_len
-    }
-
     pub fn file_stats(&self) -> FileStats {
         self.inner.file_stats.lock().clone()
     }
@@ -96,7 +100,7 @@ impl PartitionFile {
 
         let mut stats = self.inner.file_stats.lock();
         stats.merge(&delta);
-        if !(self.inner.writable_func)(stats.data_len) {
+        if !(self.inner.writable_func)(stats.get_data_len()) {
             *state = FileState::Pending;
         }
         Ok(())
@@ -109,7 +113,8 @@ impl PartitionFile {
 
     pub fn is_readable(&self) -> bool {
         let state = self.inner.state.lock();
-        self.data_len() > 0 && matches!(*state, FileState::Active | FileState::Pending)
+        matches!(*state, FileState::Active | FileState::Pending)
+            && self.file_stats().get_data_len() > 0
     }
 }
 
@@ -199,7 +204,11 @@ impl PartitionFiles {
     }
 
     pub fn total_size(&self) -> u64 {
-        self.files.read().iter().map(PartitionFile::data_len).sum()
+        self.files
+            .read()
+            .iter()
+            .map(|file| file.file_stats().get_data_len())
+            .sum()
     }
 }
 
@@ -224,7 +233,9 @@ mod tests {
         first.commit_write((4, index_size).into())?;
         let current = files.get_writable_file()?;
         assert_eq!(current.storage_id(), 0);
-        assert_eq!(current.data_len(), 4);
+        let stats = current.file_stats();
+        assert_eq!(stats.get_data_len(), 4);
+        assert_eq!(stats.get_index_len(), index_size);
         current.commit_write((6, index_size).into())?;
         assert!(!first.is_active());
         assert!(first.is_readable());
@@ -233,21 +244,21 @@ mod tests {
 
         let next = files.get_writable_file()?;
         assert_eq!(next.storage_id(), 1);
-        assert_eq!(next.data_len(), 0);
+        assert_eq!(next.file_stats(), FileStats::default());
         assert_eq!(files.list_readable_files()?.len(), 1);
-        assert_eq!(files.get_readable_file(0)?.data_len(), 10);
+        assert_eq!(files.get_readable_file(0)?.file_stats().get_data_len(), 10);
         assert!(files.get_readable_file(1).is_err());
         next.commit_write((3, index_size).into())?;
         assert_eq!(next.file_stats(), FileStats::from((3, index_size)));
         assert!(next.is_active());
-        assert_eq!(files.get_readable_file(1)?.data_len(), 3);
+        assert_eq!(files.get_readable_file(1)?.file_stats().get_data_len(), 3);
         assert!(files.get_readable_file(2).is_err());
         assert_eq!(files.total_size(), 13);
 
         let readable: Vec<_> = files
             .list_readable_files()?
             .iter()
-            .map(|file| (file.storage_id(), file.data_len()))
+            .map(|file| (file.storage_id(), file.file_stats().get_data_len()))
             .collect();
         assert_eq!(readable, [(0, 10), (1, 3)]);
         Ok(())
