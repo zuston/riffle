@@ -33,6 +33,7 @@ pub mod io_layer_throttle;
 mod io_layer_timeout;
 pub mod layers;
 pub mod options;
+pub(super) mod partition_file;
 pub mod read_options;
 pub mod sync_io;
 

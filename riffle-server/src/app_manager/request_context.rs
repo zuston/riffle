@@ -10,10 +10,13 @@ use crate::store::mem::buffer::MemBlockBatch;
 use crate::store::Block;
 use crate::urpc::command::ReadSegment;
 use bytes::Bytes;
+use clap::builder::Str;
 use croaring::Treemap;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
+
+pub type StorageId = i32;
 
 #[derive(Debug, Clone)]
 pub struct PurgeDataContext {
@@ -149,6 +152,7 @@ impl WritingViewContext {
 pub struct ReadingViewContext {
     pub uid: PartitionUId,
     pub reading_options: ReadingOptions,
+    pub storage_id: StorageId,
     pub task_ids_filter: Option<Treemap>,
     pub rpc_source: RpcType,
 
@@ -179,6 +183,7 @@ impl ReadingViewContext {
         ReadingViewContext {
             uid,
             reading_options,
+            storage_id: 0,
             task_ids_filter: None,
             rpc_source,
             read_ahead_client_enabled: false,
@@ -189,6 +194,11 @@ impl ReadingViewContext {
             task_id: 0,
             io_mode: Default::default(),
         }
+    }
+
+    pub fn with_storage_id(mut self, storage_id: StorageId) -> Self {
+        self.storage_id = storage_id;
+        self
     }
 
     // task_ids_filter and sequential_read are mutually exclusive.

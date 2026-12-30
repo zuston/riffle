@@ -168,6 +168,7 @@ buffer_ticket_check_interval_sec = 10
 
 [localfile_store]
 data_paths = ["/var/data/path1", "/var/data/path2"]
+# single_partition_file_size_threshold = "128MiB"
 min_number_of_available_disks = 1
 disk_high_watermark = 0.8
 disk_low_watermark = 0.7

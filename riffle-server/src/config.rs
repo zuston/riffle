@@ -18,6 +18,7 @@
 use crate::block_id_manager::BlockIdManagerType;
 use crate::store::mem::buffer::BufferType;
 use crate::store::ResponseDataIndex::Local;
+use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -150,6 +151,8 @@ pub struct KerberosSecurityConfig {
 pub struct LocalfileStoreConfig {
     pub data_paths: Vec<String>,
     pub min_number_of_available_disks: Option<i32>,
+    /// Once a file reaches this size, the next batch starts a new file. Omit for one file per partition.
+    pub single_partition_file_size_threshold: Option<ByteSize>,
 
     #[serde(
         default = "as_default_write_concurrency_per_disk",
@@ -314,6 +317,7 @@ impl LocalfileStoreConfig {
         LocalfileStoreConfig {
             data_paths,
             min_number_of_available_disks: Some(1),
+            single_partition_file_size_threshold: None,
             write_concurrency_per_disk: as_default_write_concurrency_per_disk(),
             launch_purge_enable: false,
             disk_high_watermark: as_default_disk_high_watermark(),
@@ -1175,6 +1179,23 @@ mod test {
         // check labels of metrics
         let metrics_labels = decoded.metrics.unwrap().labels;
         assert_eq!(2, metrics_labels.unwrap().len());
+    }
+
+    #[test]
+    fn single_partition_file_size_threshold_is_optional() {
+        let parse = |toml| toml::from_str::<super::LocalfileStoreConfig>(toml);
+        let config = parse("data_paths = []").unwrap();
+        assert_eq!(config.single_partition_file_size_threshold, None);
+
+        let config =
+            parse("data_paths = []\nsingle_partition_file_size_threshold = \"128MiB\"").unwrap();
+        assert_eq!(
+            config.single_partition_file_size_threshold,
+            Some(ByteSize::mib(128))
+        );
+        assert!(
+            parse("data_paths = []\nsingle_partition_file_size_threshold = \"invalid\"").is_err()
+        );
     }
 
     #[test]

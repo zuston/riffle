@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 
 use super::buffer::ReadBatch;
 use super::hybrid_read_handler::HybridReadHandler;
-use super::localfile_read_handler::LocalfileReadHandler;
+use super::localfile_read_handler::LocalFileReadHandler;
 use super::memory_read_handler::MemoryReadHandler;
 #[cfg(any(feature = "gcs", feature = "s3"))]
 use super::object_read_handler::ObjectReadHandler;
@@ -92,7 +92,7 @@ impl ReadHandler for MultiServersReadHandler<'_> {
             };
             let handlers: Vec<Box<dyn ReadHandler + '_>> = vec![
                 Box::new(MemoryReadHandler::new(context.clone(), &expected_block_ids)),
-                Box::new(LocalfileReadHandler::new(
+                Box::new(LocalFileReadHandler::new(
                     context.clone(),
                     expected_block_ids.clone(),
                 )),

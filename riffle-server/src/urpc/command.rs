@@ -7,11 +7,12 @@ use crate::app_manager::request_context::{
 use crate::app_manager::AppManagerRef;
 use crate::config::{RpcVersion, UrpcNetEngine};
 use crate::constant::StatusCode;
+use crate::error::WorkerError;
 use crate::metric::{
     RPC_BATCH_BYTES_OPERATION, RPC_BATCH_DATA_BYTES_HISTOGRAM, URPC_SEND_DATA_TRANSPORT_TIME,
 };
 use crate::store::ResponseDataIndex::Local;
-use crate::store::{Block, DataBytes, LocalDataIndex, ResponseData};
+use crate::store::{Block, DataBytes, LocalDataIndex, ResponseData, ResponseDataIndex};
 use crate::urpc::connection::Connection;
 use crate::urpc::frame::Frame;
 use crate::urpc::shutdown::Shutdown;
@@ -282,6 +283,15 @@ pub struct ReadSegment {
 }
 
 impl GetLocalDataRequestV2Command {
+    fn read_context(&self, uid: PartitionUId, engine: UrpcNetEngine) -> ReadingViewContext {
+        ReadingViewContext::new(
+            uid,
+            ReadingOptions::FILE_OFFSET_AND_LEN(self.offset, i64::from(self.length)),
+            RpcType::URPC(engine),
+        )
+        .with_storage_id(self.storage_id)
+    }
+
     pub(crate) async fn process(
         &self,
         app_manager_ref: AppManagerRef,
@@ -293,11 +303,7 @@ impl GetLocalDataRequestV2Command {
         let app_id = self.app_id.as_str();
         let shuffle_id = self.shuffle_id;
         let partition_id = self.partition_id;
-        let offset = self.offset;
-        let length = self.length;
         let application_id = ApplicationId::from(app_id);
-        // ignore the storage id.
-        let storage_id = self.storage_id;
 
         let app = app_manager_ref.get_app(&application_id);
         if app.is_none() {
@@ -312,11 +318,7 @@ impl GetLocalDataRequestV2Command {
 
         let app = app.unwrap();
         let uid = PartitionUId::new(&application_id, shuffle_id, partition_id);
-        let ctx = ReadingViewContext::new(
-            uid,
-            ReadingOptions::FILE_OFFSET_AND_LEN(offset, length as i64),
-            RpcType::URPC(urpc_engine),
-        );
+        let ctx = self.read_context(uid, urpc_engine);
         let mut len = 0;
         let read_timer = Instant::now();
         let command = match app
@@ -365,6 +367,17 @@ impl GetLocalDataRequestV2Command {
 }
 
 impl GetLocalDataRequestV3Command {
+    fn read_context(&self, uid: PartitionUId, engine: UrpcNetEngine) -> ReadingViewContext {
+        ReadingViewContext::new(
+            uid,
+            ReadingOptions::FILE_OFFSET_AND_LEN(self.offset, i64::from(self.length)),
+            RpcType::URPC(engine),
+        )
+        .with_storage_id(self.storage_id)
+        .with_localfile_next_read_segments(self.next_read_segments.clone())
+        .with_task_id(self.task_id)
+    }
+
     pub(crate) async fn process(
         &self,
         app_manager_ref: AppManagerRef,
@@ -376,11 +389,7 @@ impl GetLocalDataRequestV3Command {
         let app_id = self.app_id.as_str();
         let shuffle_id = self.shuffle_id;
         let partition_id = self.partition_id;
-        let offset = self.offset;
-        let length = self.length;
         let application_id = ApplicationId::from(app_id);
-        // todo: haven't support multi disk for one partition.
-        let storage_id = self.storage_id;
 
         let app = app_manager_ref.get_app(&application_id);
         if app.is_none() {
@@ -395,13 +404,7 @@ impl GetLocalDataRequestV3Command {
 
         let app = app.unwrap();
         let uid = PartitionUId::new(&application_id, shuffle_id, partition_id);
-        let ctx = ReadingViewContext::new(
-            uid,
-            ReadingOptions::FILE_OFFSET_AND_LEN(offset, length as i64),
-            RpcType::URPC(urpc_engine),
-        )
-        .with_localfile_next_read_segments(self.next_read_segments.clone())
-        .with_task_id(self.task_id);
+        let ctx = self.read_context(uid, urpc_engine);
         let mut len = 0;
         let command = match app
             .select(ctx)
@@ -538,7 +541,6 @@ pub struct GetLocalDataIndexV2ResponseCommand {
     pub(crate) status_code: i32,
     pub(crate) ret_msg: String,
     pub(crate) data_index: LocalDataIndex,
-    pub(crate) storage_ids: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -584,58 +586,13 @@ impl GetLocalDataIndexRequestCommand {
             RpcVersion::V1
         };
 
-        let mut len = 0;
         let result = app
             .list_index(ctx)
             .instrument_await(format!("listing localfile index for app:{}", &app_id))
             .await;
-        let frame = match rpc_version {
-            RpcVersion::V1 => {
-                let command = match result {
-                    Ok(index) => {
-                        let Local(result) = index;
-                        len = result.index_data.len();
-                        GetLocalDataIndexResponseCommand {
-                            request_id,
-                            status_code: StatusCode::SUCCESS.into(),
-                            ret_msg: "".to_string(),
-                            data_index: result,
-                        }
-                    }
-                    Err(e) => GetLocalDataIndexResponseCommand {
-                        request_id,
-                        status_code: StatusCode::INTERNAL_ERROR.into(),
-                        ret_msg: format!("Errors on listing local index. err: {:#?}", e),
-                        data_index: Default::default(),
-                    },
-                };
-                Frame::GetLocalDataIndexResponse(command)
-            }
-            _ => {
-                let command = match result {
-                    Ok(index) => {
-                        let Local(result) = index;
-                        len = result.index_data.len();
-                        GetLocalDataIndexV2ResponseCommand {
-                            request_id,
-                            status_code: StatusCode::SUCCESS.into(),
-                            ret_msg: "".to_string(),
-                            data_index: result,
-                            // todo: haven't support multi disk for one partition.
-                            storage_ids: vec![0],
-                        }
-                    }
-                    Err(e) => GetLocalDataIndexV2ResponseCommand {
-                        request_id,
-                        status_code: StatusCode::INTERNAL_ERROR.into(),
-                        ret_msg: format!("Errors on listing local index. err: {:#?}", e),
-                        data_index: Default::default(),
-                        storage_ids: vec![],
-                    },
-                };
-                Frame::GetLocalDataIndexV2Response(command)
-            }
-        };
+        let len = result
+            .as_ref()
+            .map_or(0, |Local(index)| index.index_data.len());
         info!(
             "[get_local_index] duration {}(ms) with {} bytes. app_id: {}, shuffle_id: {}, partition_id: {}",
             timer.elapsed().as_millis(),
@@ -644,7 +601,50 @@ impl GetLocalDataIndexRequestCommand {
             shuffle_id,
             partition_id,
         );
-        Ok(frame)
+        Ok(Self::response(request_id, rpc_version, result))
+    }
+
+    fn response(
+        request_id: i64,
+        rpc_version: RpcVersion,
+        result: Result<ResponseDataIndex, WorkerError>,
+    ) -> Frame {
+        let (status, ret_msg, mut data_index) = match result {
+            Ok(Local(index))
+                if rpc_version == RpcVersion::V1
+                    && !matches!(index.storage_ids.as_slice(), [] | [0]) =>
+            {
+                (
+                    StatusCode::INVALID_REQUEST,
+                    "Multiple local files require uRPC index V2 and data V2 or newer".to_owned(),
+                    LocalDataIndex::default(),
+                )
+            }
+            Ok(Local(index)) => (StatusCode::SUCCESS, String::new(), index),
+            Err(e) => (
+                StatusCode::INTERNAL_ERROR,
+                format!("Errors on listing local index. err: {e:#?}"),
+                LocalDataIndex::default(),
+            ),
+        };
+        if rpc_version == RpcVersion::V1 {
+            return Frame::GetLocalDataIndexResponse(GetLocalDataIndexResponseCommand {
+                request_id,
+                status_code: status.into(),
+                ret_msg,
+                data_index,
+            });
+        }
+        // Legacy uRPC V2 clients expect a single storage ID even for an empty index.
+        if matches!(status, StatusCode::SUCCESS) && data_index.storage_ids.is_empty() {
+            data_index.storage_ids.push(0);
+        }
+        Frame::GetLocalDataIndexV2Response(GetLocalDataIndexV2ResponseCommand {
+            request_id,
+            status_code: status.into(),
+            ret_msg,
+            data_index,
+        })
     }
 }
 
@@ -837,5 +837,103 @@ impl SendDataRequestCommand {
         }
 
         (insert_len, insert_failure_occur, insert_failure_message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_data_requests_forward_storage_id() {
+        let v2 = GetLocalDataRequestV2Command {
+            storage_id: 7,
+            ..Default::default()
+        };
+        let v3 = GetLocalDataRequestV3Command {
+            storage_id: 12,
+            task_id: 5,
+            next_read_segments: vec![ReadSegment {
+                offset: 16,
+                length: 4,
+            }],
+            ..Default::default()
+        };
+        let ctx = v2.read_context(PartitionUId::default(), UrpcNetEngine::TOKIO);
+        assert_eq!(ctx.storage_id, 7);
+        let ctx = v3.read_context(PartitionUId::default(), UrpcNetEngine::URING);
+        assert_eq!(ctx.storage_id, 12);
+        assert_eq!(ctx.task_id, 5);
+        assert_eq!(ctx.localfile_next_read_segments[0].offset, 16);
+    }
+
+    fn local_index(version: RpcVersion, storage_ids: Vec<i32>) -> Frame {
+        let index = LocalDataIndex {
+            storage_ids,
+            index_data: Bytes::from_static(b"index").into(),
+            data_file_len: 32,
+        };
+        GetLocalDataIndexRequestCommand::response(1, version, Ok(Local(index)))
+    }
+
+    #[test]
+    fn local_index_v1_rejects_even_one_numbered_file() {
+        let Frame::GetLocalDataIndexResponse(single) = local_index(RpcVersion::V1, vec![0]) else {
+            panic!("expected V1 response");
+        };
+        assert_eq!(single.status_code, StatusCode::SUCCESS as i32);
+        let Frame::GetLocalDataIndexResponse(rejected) = local_index(RpcVersion::V1, vec![7])
+        else {
+            panic!("expected V1 response");
+        };
+        assert_eq!(rejected.status_code, StatusCode::INVALID_REQUEST as i32);
+        assert_eq!(rejected.data_index.index_data.len(), 0);
+    }
+
+    #[test]
+    fn local_index_v2_preserves_file_ids_in_order() {
+        use crate::urpc::frame::MessageType;
+        use bytes::{Buf, BytesMut};
+
+        for expected in [vec![0], vec![7, 12]] {
+            let frame = local_index(RpcVersion::V2, expected.clone());
+            let mut head = BytesMut::new();
+            let body = frame.encode_head(&mut head).unwrap().unwrap();
+            assert_eq!(head.get_i32(), 28 + 4 * expected.len() as i32);
+            assert_eq!(
+                head.get_u8(),
+                MessageType::GetLocalDataIndexV2Response as u8
+            );
+            assert_eq!(head.get_i32(), body.len() as i32);
+            assert_eq!(head.get_i64(), 1);
+            assert_eq!(head.get_i32(), StatusCode::SUCCESS as i32);
+            assert_eq!(head.get_i32(), 0);
+            assert_eq!(head.get_i64(), 32);
+            assert_eq!(head.get_i32(), expected.len() as i32);
+            for id in expected {
+                assert_eq!(head.get_i32(), id);
+            }
+            assert!(head.is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_local_index_succeeds_for_both_versions() {
+        let response = |version| {
+            GetLocalDataIndexRequestCommand::response(
+                1,
+                version,
+                Ok(Local(LocalDataIndex::default())),
+            )
+        };
+        let Frame::GetLocalDataIndexResponse(v1) = response(RpcVersion::V1) else {
+            panic!("expected V1 response");
+        };
+        assert_eq!(v1.status_code, StatusCode::SUCCESS as i32);
+        let Frame::GetLocalDataIndexV2Response(v2) = response(RpcVersion::V2) else {
+            panic!("expected V2 response");
+        };
+        assert_eq!(v2.status_code, StatusCode::SUCCESS as i32);
+        assert_eq!(v2.data_index.storage_ids, [0]);
     }
 }
