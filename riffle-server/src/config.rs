@@ -147,12 +147,32 @@ pub struct KerberosSecurityConfig {
 
 // =========================================================
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FileSpillOptions {
+    pub max_concurrency: usize,
+    pub max_attempts: usize,
+    pub retry_interval_ms: u64,
+}
+
+impl Default for FileSpillOptions {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 4,
+            max_attempts: 3,
+            retry_interval_ms: 1000,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LocalfileStoreConfig {
     pub data_paths: Vec<String>,
     pub min_number_of_available_disks: Option<i32>,
     /// Once a file reaches this size, the next batch starts a new file. Omit for one file per partition.
     pub single_partition_file_size_threshold: Option<ByteSize>,
+    /// Upload rotated files to the remote store. Omit to keep them on local disk.
+    pub async_spill: Option<FileSpillOptions>,
 
     #[serde(
         default = "as_default_write_concurrency_per_disk",
@@ -318,6 +338,7 @@ impl LocalfileStoreConfig {
             data_paths,
             min_number_of_available_disks: Some(1),
             single_partition_file_size_threshold: None,
+            async_spill: None,
             write_concurrency_per_disk: as_default_write_concurrency_per_disk(),
             launch_purge_enable: false,
             disk_high_watermark: as_default_disk_high_watermark(),

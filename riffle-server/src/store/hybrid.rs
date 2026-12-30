@@ -168,12 +168,6 @@ impl HybridStore {
             }
         }
 
-        if StorageType::contains_localfile(&store_type) {
-            let localfile_store =
-                LocalFileStore::from(config.localfile_store.unwrap(), runtime_manager.clone());
-            persistent_stores.push_front(Arc::new(localfile_store));
-        }
-
         if StorageType::contains_hdfs(&store_type) {
             #[cfg(not(feature = "hdfs"))]
             panic!("The binary is not compiled with feature of hdfs! So the storage type can't involve hdfs.");
@@ -182,6 +176,16 @@ impl HybridStore {
             let hdfs_store = HdfsStore::from(config.hdfs_store.unwrap(), &runtime_manager);
             #[cfg(feature = "hdfs")]
             persistent_stores.push_back(Arc::new(hdfs_store));
+        }
+
+        if StorageType::contains_localfile(&store_type) {
+            // Share the remote store with local spills and keep local disk as the warm tier.
+            let localfile_store = LocalFileStore::from(
+                config.localfile_store.unwrap(),
+                runtime_manager.clone(),
+                persistent_stores.front().cloned(),
+            );
+            persistent_stores.push_front(Arc::new(localfile_store));
         }
 
         let hybrid_conf = config.hybrid_store;
@@ -789,6 +793,8 @@ impl Store for HybridStore {
     }
 
     async fn purge(&self, ctx: &PurgeDataContext) -> Result<()> {
+        // TODO: Coordinate app and shuffle purge with queued and in-flight memory and local
+        // file spills so late completions cannot recreate purged data or deduct usage twice.
         let app_id = &ctx.get_app_id();
         self.hot_store.purge(ctx).await?;
         info!("Removed data of app:[{}] in hot store", app_id);

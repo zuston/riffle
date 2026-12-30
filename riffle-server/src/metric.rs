@@ -455,6 +455,16 @@ pub static TOTAL_LOCALFILE_USED: Lazy<IntCounter> = Lazy::new(|| {
         .expect("metric should be created")
 });
 
+pub static TOTAL_LOCALFILE_SPILLS: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec_with_registry!(
+        "total_localfile_spills",
+        "Local partition file uploads by final result",
+        &["result"],
+        REGISTRY
+    )
+    .expect("metric should be created")
+});
+
 pub static TOTAL_HDFS_USED: Lazy<IntCounter> = Lazy::new(|| {
     IntCounter::new("total_hdfs_used", "Total hdfs used").expect("metric should be created")
 });

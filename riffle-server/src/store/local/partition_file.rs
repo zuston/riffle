@@ -1,6 +1,8 @@
 use crate::app_manager::partition_identifier::PartitionUId;
 use crate::app_manager::request_context::StorageId;
+use crate::store::local::delegator::LocalDiskDelegator;
 use anyhow::{anyhow, ensure, Context, Result};
+use libc::stat;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -42,6 +44,8 @@ impl From<(u64, u64)> for FileStats {
 }
 
 struct FileInner {
+    io: LocalDiskDelegator,
+
     storage_id: StorageId,
     uid: PartitionUId,
     writable_func: Box<dyn Fn(u64) -> bool + Send + Sync>,
@@ -52,12 +56,14 @@ struct FileInner {
 
 impl PartitionFile {
     pub fn new(
+        io: LocalDiskDelegator,
         uid: PartitionUId,
         storage_id: StorageId,
         writable_func: impl Fn(u64) -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
             inner: Arc::new(FileInner {
+                io,
                 uid,
                 storage_id,
                 writable_func: Box::new(writable_func),
@@ -65,6 +71,14 @@ impl PartitionFile {
                 file_stats: Mutex::new(FileStats::default()),
             }),
         }
+    }
+
+    pub fn io(&self) -> &LocalDiskDelegator {
+        &self.inner.io
+    }
+
+    pub fn uid(&self) -> &PartitionUId {
+        &self.inner.uid
     }
 
     pub fn storage_id(&self) -> StorageId {
@@ -101,20 +115,50 @@ impl PartitionFile {
         let mut stats = self.inner.file_stats.lock();
         stats.merge(&delta);
         if !(self.inner.writable_func)(stats.get_data_len()) {
-            *state = FileState::Pending;
+            *state = FileState::ReadOnly;
         }
         Ok(())
     }
 
+    /// Claim a read-only file once for the entire upload, including retries.
+    pub fn mark_upload(&self) -> bool {
+        let mut state = self.inner.state.lock();
+        if *state != FileState::ReadOnly {
+            return false;
+        }
+        *state = FileState::Uploading;
+        true
+    }
+
+    pub fn complete_upload(&self, success: bool) -> bool {
+        let mut state = self.inner.state.lock();
+
+        if *state != FileState::Uploading {
+            return false;
+        }
+
+        *state = if success {
+            FileState::Uploaded
+        } else {
+            FileState::UploadFailed
+        };
+
+        true
+    }
+
     pub fn is_active(&self) -> bool {
         let state = self.inner.state.lock();
-        *state == FileState::Active
+        state.is_active()
     }
 
     pub fn is_readable(&self) -> bool {
         let state = self.inner.state.lock();
-        matches!(*state, FileState::Active | FileState::Pending)
-            && self.file_stats().get_data_len() > 0
+        state.is_readable() && self.file_stats().get_data_len() > 0
+    }
+
+    pub fn is_uploaded(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.is_uploaded()
     }
 }
 
@@ -125,24 +169,47 @@ pub struct FilePath {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
 pub enum FileState {
     Active,
-    Pending,
+    ReadOnly,
     Uploading,
     Uploaded,
+    UploadFailed,
+}
+
+impl FileState {
+    pub fn is_active(&self) -> bool {
+        matches!(*self, Self::Active)
+    }
+
+    pub fn is_readable(&self) -> bool {
+        matches!(
+            *self,
+            Self::Active | Self::ReadOnly | Self::Uploading | Self::UploadFailed
+        )
+    }
+
+    pub fn is_uploaded(&self) -> bool {
+        matches!(*self, Self::Uploaded)
+    }
 }
 
 pub struct PartitionFiles {
+    io: LocalDiskDelegator,
     partition_uid: PartitionUId,
     files: RwLock<Vec<PartitionFile>>,
     single_file_size_threshold: Option<u64>,
 }
 
 impl PartitionFiles {
-    pub fn new(uid: &PartitionUId, single_file_size_threshold: Option<u64>) -> Self {
-        let first = Self::new_file(uid, 0, single_file_size_threshold);
+    pub fn new(
+        io: LocalDiskDelegator,
+        uid: &PartitionUId,
+        single_file_size_threshold: Option<u64>,
+    ) -> Self {
+        let first = Self::new_file(&io, uid, 0, single_file_size_threshold);
         Self {
+            io,
             partition_uid: uid.clone(),
             files: RwLock::new(vec![first]),
             single_file_size_threshold,
@@ -150,11 +217,12 @@ impl PartitionFiles {
     }
 
     fn new_file(
+        io: &LocalDiskDelegator,
         uid: &PartitionUId,
         storage_id: StorageId,
         threshold: Option<u64>,
     ) -> PartitionFile {
-        PartitionFile::new(uid.clone(), storage_id, move |data_len| {
+        PartitionFile::new(io.clone(), uid.clone(), storage_id, move |data_len| {
             threshold.is_none_or(|limit| data_len < limit)
         })
     }
@@ -173,6 +241,7 @@ impl PartitionFiles {
             .checked_add(1)
             .context("partition exhausted storage IDs")?;
         let next = Self::new_file(
+            &self.io,
             &self.partition_uid,
             storage_id,
             self.single_file_size_threshold,
@@ -194,7 +263,7 @@ impl PartitionFiles {
         Ok(file.clone())
     }
 
-    pub fn list_readable_files(&self) -> Result<Vec<PartitionFile>> {
+    pub fn get_readable_files(&self) -> Result<Vec<PartitionFile>> {
         let files = self.files.read();
         Ok(files
             .iter()
@@ -207,6 +276,7 @@ impl PartitionFiles {
         self.files
             .read()
             .iter()
+            .filter(|file| !file.is_uploaded())
             .map(|file| file.file_stats().get_data_len())
             .sum()
     }
@@ -221,12 +291,17 @@ mod tests {
     #[test]
     fn basic_test() -> Result<()> {
         let uid = PartitionUId::new(&ApplicationId::from("app"), 3, 7);
-        let files = PartitionFiles::new(&uid, Some(10));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().display().to_string();
+        let runtime = crate::runtime::manager::RuntimeManager::default();
+        let config = crate::config::LocalfileStoreConfig::new(vec![path.clone()]);
+        let disk = LocalDiskDelegator::new(&runtime, &path, &config);
+        let files = PartitionFiles::new(disk, &uid, Some(10));
         let first = files.get_writable_file()?;
         let paths = first.to_paths()?;
         assert_eq!(paths.data_path, "app/3/partition-7/0.data");
         assert_eq!(paths.index_path, "app/3/partition-7/0.index");
-        assert!(files.list_readable_files()?.is_empty());
+        assert!(files.get_readable_files()?.is_empty());
         assert_eq!(files.total_size(), 0);
 
         let index_size = INDEX_BLOCK_SIZE as u64;
@@ -245,7 +320,7 @@ mod tests {
         let next = files.get_writable_file()?;
         assert_eq!(next.storage_id(), 1);
         assert_eq!(next.file_stats(), FileStats::default());
-        assert_eq!(files.list_readable_files()?.len(), 1);
+        assert_eq!(files.get_readable_files()?.len(), 1);
         assert_eq!(files.get_readable_file(0)?.file_stats().get_data_len(), 10);
         assert!(files.get_readable_file(1).is_err());
         next.commit_write((3, index_size).into())?;
@@ -256,7 +331,7 @@ mod tests {
         assert_eq!(files.total_size(), 13);
 
         let readable: Vec<_> = files
-            .list_readable_files()?
+            .get_readable_files()?
             .iter()
             .map(|file| (file.storage_id(), file.file_stats().get_data_len()))
             .collect();
