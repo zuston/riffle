@@ -125,7 +125,7 @@ jobs:
               git config --global --add safe.directory /src
               # Build separately to avoid enabling server features in the coordinator.
               cargo build --locked --release -p riffle-server --bin riffle-server \
-                --no-default-features --features logforth,jemalloc,io-uring
+                --no-default-features --features logforth,jemalloc,io-uring,gcs,s3
               cargo build --locked --release -p riffle-coordinator --bin riffle-coordinator \
                 --no-default-features --features logforth
               install /target/release/riffle-server /target/release/riffle-coordinator /out/

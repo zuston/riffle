@@ -11,7 +11,7 @@ COPY riffle-ctl riffle-ctl
 COPY riffle-proto riffle-proto
 ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
 RUN cargo build --locked -p riffle-server --bin riffle-server \
-        --no-default-features --features logforth,jemalloc,io-uring \
+        --no-default-features --features logforth,jemalloc,io-uring,gcs,s3 \
     && cargo build --locked -p riffle-coordinator --bin riffle-coordinator \
         --no-default-features --features logforth
 
