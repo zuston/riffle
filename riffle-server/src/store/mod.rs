@@ -97,6 +97,8 @@ pub enum ResponseDataIndex {
 pub struct LocalDataIndex {
     pub index_data: DataBytes,
     pub data_file_len: i64,
+    /// One storage ID per file in index order, including 0 in single-file mode.
+    pub storage_ids: Vec<i32>,
 }
 
 #[derive(Debug)]

@@ -152,9 +152,10 @@ impl Frame {
             Frame::GetLocalDataIndexV2Response(resp) => {
                 let msg_bytes = resp.ret_msg.as_bytes();
                 let index_bytes = &resp.data_index.index_data;
-                head.reserve(HEADER_LEN + 28 + msg_bytes.len() + 4 * resp.storage_ids.len());
+                let storage_ids = &resp.data_index.storage_ids;
+                head.reserve(HEADER_LEN + 28 + msg_bytes.len() + 4 * storage_ids.len());
                 head.put_i32(
-                    msg_bytes.len() as i32 + 8 + 4 + 4 + 8 + 4 + 4 * resp.storage_ids.len() as i32,
+                    msg_bytes.len() as i32 + 8 + 4 + 4 + 8 + 4 + 4 * storage_ids.len() as i32,
                 );
                 head.put_u8(MessageType::GetLocalDataIndexV2Response as u8);
                 head.put_i32(index_bytes.len() as i32);
@@ -163,9 +164,9 @@ impl Frame {
                 head.put_i32(msg_bytes.len() as i32);
                 head.put(msg_bytes);
                 head.put_i64(resp.data_index.data_file_len);
-                head.put_i32(resp.storage_ids.len() as i32);
-                for storage_id in &resp.storage_ids {
-                    head.put_i32(*storage_id as i32);
+                head.put_i32(storage_ids.len() as i32);
+                for &storage_id in storage_ids {
+                    head.put_i32(storage_id);
                 }
                 Ok(Some(index_bytes))
             }

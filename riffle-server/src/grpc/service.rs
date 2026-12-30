@@ -584,7 +584,7 @@ impl ShuffleServer for DefaultShuffleServer {
                     status: StatusCode::SUCCESS.into(),
                     ret_msg: "".to_string(),
                     data_file_len: data_index.data_file_len,
-                    storage_ids: vec![],
+                    storage_ids: data_index.storage_ids,
                 }))
             }
         }
@@ -621,11 +621,14 @@ impl ShuffleServer for DefaultShuffleServer {
         let partition_id = PartitionUId::new(&app_id, shuffle_id, partition_id);
         let data_fetched_result = app
             .unwrap()
-            .select(ReadingViewContext::new(
-                partition_id.clone(),
-                ReadingOptions::FILE_OFFSET_AND_LEN(req.offset, req.length as i64),
-                RpcType::GRPC,
-            ))
+            .select(
+                ReadingViewContext::new(
+                    partition_id.clone(),
+                    ReadingOptions::FILE_OFFSET_AND_LEN(req.offset, req.length as i64),
+                    RpcType::GRPC,
+                )
+                .with_storage_id(req.storage_id),
+            )
             .instrument_await(format!(
                 "select data from localfile. uid: {:?}",
                 &partition_id

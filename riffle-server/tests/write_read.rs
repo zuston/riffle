@@ -16,12 +16,13 @@
 // under the License.
 
 use bytes::{Buf, Bytes, BytesMut};
+use bytesize::ByteSize;
 use croaring::{JvmLegacy, Treemap};
 use riffle_server::app_manager::application_identifier::ApplicationId;
 use riffle_server::app_manager::partition_identifier::PartitionUId;
 use riffle_server::app_manager::request_context::{ReadingOptions, ReadingViewContext, RpcType};
 use riffle_server::app_manager::AppManagerRef;
-use riffle_server::config::Config;
+use riffle_server::config::{Config, RuntimeConfig};
 use riffle_server::grpc::protobuf::uniffle::shuffle_server_client::ShuffleServerClient;
 use riffle_server::grpc::protobuf::uniffle::{
     GetLocalShuffleDataRequest, GetLocalShuffleIndexRequest, GetMemoryShuffleDataRequest,
@@ -29,6 +30,7 @@ use riffle_server::grpc::protobuf::uniffle::{
     SendShuffleDataRequest, ShuffleBlock, ShuffleData, ShuffleRegisterRequest,
 };
 use riffle_server::id_layout::DEFAULT_BLOCK_ID_LAYOUT;
+use riffle_server::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
 use riffle_server::urpc::client::UrpcClient;
 use riffle_server::urpc::command::GetLocalDataRequestCommand;
 use std::collections::HashSet;
@@ -145,6 +147,7 @@ async fn shuffle_testing(config: &Config, app_ref: AppManagerRef) -> anyhow::Res
     let response = app
         .select(ReadingViewContext {
             uid: uid.clone(),
+            storage_id: 0,
             reading_options: ReadingOptions::MEMORY_LAST_BLOCK_ID_AND_MAX_SIZE(-1, 10000000),
             task_ids_filter: None,
             rpc_source: RpcType::GRPC,
@@ -163,6 +166,7 @@ async fn shuffle_testing(config: &Config, app_ref: AppManagerRef) -> anyhow::Res
     let response = app
         .select(ReadingViewContext {
             uid: uid.clone(),
+            storage_id: 0,
             reading_options: ReadingOptions::FILE_OFFSET_AND_LEN(0, data.len() as i64),
             task_ids_filter: None,
             rpc_source: RpcType::GRPC,
@@ -241,10 +245,13 @@ async fn shuffle_testing(config: &Config, app_ref: AppManagerRef) -> anyhow::Res
             })
             .await?;
 
-        let mut bytes = local_index_data.into_inner().index_data;
+        let index = local_index_data.into_inner();
+        let mut bytes = index.index_data;
         if bytes.is_empty() {
+            assert!(index.storage_ids.is_empty());
             continue;
         }
+        assert_eq!(index.storage_ids, [0]);
         // index_bytes_holder.put_i64(next_offset);
         // index_bytes_holder.put_i32(length);
         // index_bytes_holder.put_i32(uncompress_len);
@@ -269,7 +276,7 @@ async fn shuffle_testing(config: &Config, app_ref: AppManagerRef) -> anyhow::Res
                 offset: 0,
                 length: len,
                 timestamp: 0,
-                storage_id: 0,
+                storage_id: index.storage_ids[0],
             })
             .await?;
         let data = partitioned_local_data.into_inner().data;
@@ -340,6 +347,126 @@ async fn shuffle_testing(config: &Config, app_ref: AppManagerRef) -> anyhow::Res
     }
 
     Ok(())
+}
+
+#[tokio::test]
+async fn grpc_reads_multiple_files_for_one_partition() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut config =
+        Config::create_mem_localfile_config(0, "1M".into(), dir.path().display().to_string());
+    config.coordinator_quorum.clear();
+    config.http_port = 0;
+    config.runtime_config = RuntimeConfig {
+        read_thread_num: 1,
+        localfile_write_thread_num: 1,
+        remote_store_thread_num: 1,
+        http_thread_num: 1,
+        default_thread_num: 1,
+        dispatch_thread_num: 1,
+        read_ahead_thread_number: 1,
+    };
+    config.hybrid_store.memory_single_buffer_max_spill_size = Some("1B".into());
+    let local = config.localfile_store.as_mut().unwrap();
+    local.single_partition_file_size_threshold = Some(ByteSize::b(4));
+    local.disk_high_watermark = 1.0;
+    local.direct_io_append_enable = false;
+    let server = riffle_server::server::Server::start(config).await?;
+    let mut client =
+        ShuffleServerClient::connect(format!("http://127.0.0.1:{}", server.config().grpc_port))
+            .await?;
+    let app_id = "multi-file";
+    let registration = client
+        .register_shuffle(ShuffleRegisterRequest {
+            app_id: app_id.into(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(registration.status, 0);
+
+    // Each request triggers a separate memory spill. Wait for its index before the next write.
+    for (i, data) in [b"aa", b"bb", b"cc", b"dd", b"ee"].into_iter().enumerate() {
+        let ticket = client
+            .require_buffer(RequireBufferRequest {
+                app_id: app_id.into(),
+                require_size: 2,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(ticket.status, 0);
+        let sent = client
+            .send_shuffle_data(SendShuffleDataRequest {
+                app_id: app_id.into(),
+                require_buffer_id: ticket.require_buffer_id,
+                shuffle_data: vec![ShuffleData {
+                    partition_id: 0,
+                    block: vec![ShuffleBlock {
+                        block_id: i as i64,
+                        data: Bytes::from_static(data),
+                        length: 2,
+                        uncompress_length: 2,
+                        ..Default::default()
+                    }],
+                }],
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(sent.status, 0);
+        let expected_len = (i as i64 + 1) * 2;
+        let mut index = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let index = client
+                    .get_local_shuffle_index(GetLocalShuffleIndexRequest {
+                        app_id: app_id.into(),
+                        partition_num_per_range: 1,
+                        partition_num: 1,
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_inner();
+                assert_eq!(index.status, 0);
+                if index.data_file_len >= expected_len {
+                    return Ok::<_, tonic::Status>(index);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(index.data_file_len, expected_len);
+        assert_eq!(index.storage_ids, [0, 1, 2][..=i / 2]);
+        assert_eq!(index.index_data.len(), (i + 1) * INDEX_BLOCK_SIZE);
+        for block in 0..=i {
+            let entry = IndexCodec::decode(index.index_data.split_to(INDEX_BLOCK_SIZE))?;
+            assert_eq!(entry.block_id, block as i64);
+            assert_eq!(entry.offset, (block % 2 * 2) as i64);
+        }
+    }
+
+    let read = |storage_id, length| GetLocalShuffleDataRequest {
+        app_id: app_id.into(),
+        storage_id,
+        length,
+        partition_num_per_range: 1,
+        partition_num: 1,
+        ..Default::default()
+    };
+    for (id, expected) in [(0, &b"aabb"[..]), (1, b"ccdd"), (2, b"ee")] {
+        let response = client
+            .get_local_shuffle_data(read(id, expected.len() as i32))
+            .await?
+            .into_inner();
+        assert_eq!(response.status, 0);
+        assert_eq!(response.data, expected);
+    }
+    for request in [read(-1, 2), read(3, 2), read(0, 5)] {
+        let response = client.get_local_shuffle_data(request).await?.into_inner();
+        assert_ne!(response.status, 0);
+        assert!(response.data.is_empty());
+    }
+    drop(client);
+    server.shutdown().await
 }
 
 #[cfg(test)]

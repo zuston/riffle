@@ -36,57 +36,37 @@ use crate::store::{
 use std::cmp::min;
 use std::default::Default;
 use std::fs;
-use std::hash::BuildHasherDefault;
-use std::ops::Deref;
 use std::path::Path;
-use std::str::FromStr;
 
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use await_tree::InstrumentAwait;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use dashmap::DashMap;
+use bytes::Bytes;
 
 use log::{debug, error, info, warn};
 
 use crate::app_manager::app_stats::AppStats;
 use crate::app_manager::partition_identifier::PartitionUId;
-use crate::await_tree::AWAIT_TREE_REGISTRY;
 use crate::composed_bytes::ComposedBytes;
 use crate::ddashmap::DDashMap;
 use crate::runtime::manager::RuntimeManager;
 use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
 use crate::store::local::delegator::LocalDiskDelegator;
 use crate::store::local::options::{CreateOptions, WriteOptions};
+use crate::store::local::partition_file::{FilePath, PartitionFiles};
 use crate::store::local::read_options::{AheadOptions, IoMode, ReadOptions, ReadRange};
 use crate::store::local::{LocalDiskStorage, LocalIO, LocalfileStoreStat};
 use crate::util;
-use crate::util::get_crc;
 use dashmap::mapref::entry::Entry;
-use futures::AsyncReadExt;
-use fxhash::FxHasher;
 use prometheus::IntGauge;
-use std::sync::atomic::Ordering::SeqCst;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tracing::Instrument;
 
-struct PartitionDataInfo {
+struct LocalPartitionHandle {
     disk: LocalDiskDelegator,
-    pointer: Arc<AtomicU64>,
-    write_lock: Arc<Mutex<()>>,
-}
-
-impl From<LocalDiskDelegator> for PartitionDataInfo {
-    fn from(value: LocalDiskDelegator) -> Self {
-        Self {
-            disk: value,
-            pointer: Default::default(),
-            write_lock: Arc::new(Default::default()),
-        }
-    }
+    files: PartitionFiles,
+    write_lock: Mutex<()>,
 }
 
 struct PartitionLockWaitMetricsMonitor(IntGauge);
@@ -108,7 +88,7 @@ pub struct LocalFileStore {
     local_disks: Vec<LocalDiskDelegator>,
     min_number_of_available_disks: i32,
     runtime_manager: RuntimeManager,
-    partition_coordinators: DDashMap<String, Arc<PartitionDataInfo>>,
+    partition_handles: DDashMap<PartitionUId, Arc<LocalPartitionHandle>>,
 
     // just control whether to use the direct_io for append operations.
     // for the read, this is determined by the client side.
@@ -125,21 +105,9 @@ unsafe impl Sync for LocalFileStore {}
 impl LocalFileStore {
     // only for test cases
     pub fn new(local_disks: Vec<String>) -> Self {
-        let mut local_disk_instances = vec![];
-        let runtime_manager: RuntimeManager = Default::default();
-        let config = LocalfileStoreConfig::new(local_disks.clone());
-        for path in &local_disks {
-            GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER.with_label_values(&[path]);
-            local_disk_instances.push(LocalDiskDelegator::new(&runtime_manager, &path, &config));
-        }
-        LocalFileStore {
-            local_disks: local_disk_instances,
-            min_number_of_available_disks: 1,
-            runtime_manager,
-            partition_coordinators: DDashMap::default(),
-            direct_io_append_enable: false,
-            conf: Default::default(),
-        }
+        let mut config = LocalfileStoreConfig::new(local_disks);
+        config.direct_io_append_enable = false;
+        Self::from(config, RuntimeManager::default())
     }
 
     pub fn stat(&self) -> Result<LocalfileStoreStat> {
@@ -189,9 +157,9 @@ impl LocalFileStore {
             local_disks: local_disk_instances,
             min_number_of_available_disks,
             runtime_manager,
-            partition_coordinators: DDashMap::default(),
+            partition_handles: DDashMap::default(),
             direct_io_append_enable: localfile_config.direct_io_append_enable,
-            conf: localfile_config.clone(),
+            conf: localfile_config,
         }
     }
 
@@ -217,19 +185,6 @@ impl LocalFileStore {
 
     fn gen_relative_path_for_shuffle(app_id: &str, shuffle_id: i32) -> String {
         format!("{}/{}/", app_id, shuffle_id)
-    }
-
-    fn gen_relative_path_for_partition(uid: &PartitionUId) -> (String, String) {
-        (
-            format!(
-                "{}/{}/partition-{}.data",
-                uid.app_id, uid.shuffle_id, uid.partition_id
-            ),
-            format!(
-                "{}/{}/partition-{}.index",
-                uid.app_id, uid.shuffle_id, uid.partition_id
-            ),
-        )
     }
 
     fn healthy_check(&self) -> Result<bool> {
@@ -277,34 +232,36 @@ impl LocalFileStore {
         blocks: Vec<&Block>,
         app_stats: AppStats,
     ) -> Result<(), WorkerError> {
-        let (data_file_path, index_file_path) =
-            LocalFileStore::gen_relative_path_for_partition(&uid);
-
-        let mut parent_dir_is_created = true;
-        let partition_coordinator = match self.partition_coordinators.entry(data_file_path.clone())
-        {
-            Entry::Vacant(e) => {
-                parent_dir_is_created = false;
-                let disk = self.select_disk(&uid)?;
-                let obj = e.insert_entry(Arc::new(PartitionDataInfo::from(disk)));
-                obj.get().clone()
+        let handle = match self.partition_handles.entry(uid.clone()) {
+            Entry::Vacant(entry) => {
+                let new_handle = Arc::new(LocalPartitionHandle {
+                    disk: self.select_disk(&uid)?,
+                    files: PartitionFiles::new(
+                        &uid,
+                        self.conf
+                            .single_partition_file_size_threshold
+                            .map(|size| size.as_u64()),
+                    ),
+                    write_lock: Mutex::new(()),
+                });
+                entry.insert(new_handle.clone());
+                new_handle
             }
-            Entry::Occupied(v) => v.get().clone(),
+            Entry::Occupied(entry) => entry.get().clone(),
         };
 
-        let partition_write_lock = {
+        let _partition_write_lock = {
             let _waiting = PartitionLockWaitMetricsMonitor::new(
                 GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER
-                    .with_label_values(&[&partition_coordinator.disk.root()]),
+                    .with_label_values(&[&handle.disk.root()]),
             );
-            partition_coordinator
+            handle
                 .write_lock
                 .lock()
                 .instrument_await(format!("waiting the localfile partition lock. {:?}", &uid))
                 .await
         };
-        let local_disk = &partition_coordinator.disk;
-        let next_offset = partition_coordinator.pointer.load(SeqCst);
+        let local_disk = &handle.disk;
 
         if local_disk.is_corrupted()? {
             return Err(WorkerError::PARTIAL_DATA_LOST(local_disk.root()));
@@ -314,6 +271,12 @@ impl LocalFileStore {
             return Err(WorkerError::LOCAL_DISK_UNHEALTHY(local_disk.root()));
         }
 
+        let file = handle.files.get_writable_file()?;
+        let FilePath {
+            data_path: data_file_path,
+            index_path: index_file_path,
+        } = file.to_paths()?;
+        let next_offset = file.offset();
         let shuffle_file_format = self.as_format(blocks, next_offset as i64)?;
         let options = if self.direct_io_append_enable {
             WriteOptions::with_append_of_direct_io(shuffle_file_format.data, next_offset)
@@ -337,7 +300,7 @@ impl LocalFileStore {
             return Err(WorkerError::LOCAL_DISK_UNHEALTHY(local_disk.root()));
         }
 
-        if !parent_dir_is_created {
+        if file.storage_id() == 0 && next_offset == 0 {
             if let Some(path) = Path::new(&data_file_path).parent() {
                 let path = format!("{}/", path.to_str().unwrap()).as_str().to_owned();
                 local_disk
@@ -366,15 +329,12 @@ impl LocalFileStore {
             ))
             .await?;
 
+        file.incr_offset(shuffle_file_format.len as u64, index_bytes_len as u64)?;
         TOTAL_LOCALFILE_USED.inc_by(shuffle_file_format.len as u64);
         GAUGE_LOCAL_DISK_SERVICE_USED
             .with_label_values(&[&local_disk.root()])
             .add(shuffle_file_format.len as i64);
 
-        partition_coordinator
-            .deref()
-            .pointer
-            .store(shuffle_file_format.offset as u64, SeqCst);
         app_stats.inc_localfile(shuffle_file_format.len as u64);
         drop(disk_write_permit);
 
@@ -491,7 +451,10 @@ impl Store for LocalFileStore {
         let rpc_source = ctx.rpc_source;
         let io_mode = ctx.io_mode;
         let (offset, len) = match ctx.reading_options {
-            FILE_OFFSET_AND_LEN(offset, len) => (offset as u64, len as u64),
+            FILE_OFFSET_AND_LEN(offset, len) => (
+                u64::try_from(offset).context("Negative local file offset")?,
+                u64::try_from(len).context("Negative local file length")?,
+            ),
             _ => (0, 0),
         };
 
@@ -502,13 +465,12 @@ impl Store for LocalFileStore {
             }));
         }
 
-        let (data_file_path, _) = LocalFileStore::gen_relative_path_for_partition(&uid);
-        // Own the coordinator so asynchronous reads never retain a shard lock.
-        let coordinator = self
-            .partition_coordinators
-            .get(&data_file_path)
+        // Own the handle so asynchronous reads never retain a shard lock.
+        let handle = self
+            .partition_handles
+            .get(&uid)
             .map(|entry| Arc::clone(entry.value()));
-        match coordinator {
+        match handle {
             None => {
                 warn!(
                     "There is no cached data in localfile store for [{:?}]",
@@ -518,15 +480,24 @@ impl Store for LocalFileStore {
                     data: Default::default(),
                 }))
             }
-            Some(coordinator) => {
-                let local_disk = &coordinator.disk;
+            Some(handle) => {
+                let local_disk = &handle.disk;
                 if local_disk.is_corrupted()? {
                     return Err(WorkerError::LOCAL_DISK_OWNED_BY_PARTITION_CORRUPTED(
                         local_disk.root(),
                     ));
                 }
 
-                // Setting up the read options for downstream to determinize io mode ...
+                let file = handle.files.get_readable_file(ctx.storage_id)?;
+                let data_len = file.offset();
+                if offset + len > data_len {
+                    return Err(anyhow!(
+                        "Read offset {offset} length {len} exceeds file {} size {data_len} for {uid}",
+                        ctx.storage_id
+                    ).into());
+                }
+                let data_file_path = file.to_paths()?.data_path;
+
                 let mut read_options = ReadOptions::default()
                     .with_read_range(ReadRange::RANGE(offset, len))
                     .with_task_id(ctx.task_id);
@@ -556,7 +527,7 @@ impl Store for LocalFileStore {
                         sequential: ctx.sequential,
                         read_batch_number: ctx.read_ahead_batch_number,
                         read_batch_size: ctx.read_ahead_batch_size,
-                        next_read_segments: ctx.localfile_next_read_segments.clone(),
+                        next_read_segments: ctx.localfile_next_read_segments,
                     };
                     read_options = read_options.with_ahead_options(ahead);
                 }
@@ -586,69 +557,73 @@ impl Store for LocalFileStore {
         &self,
         ctx: ReadingIndexViewContext,
     ) -> Result<ResponseDataIndex, WorkerError> {
-        let uid = &ctx.partition_id;
-        let (data_file_path, index_file_path) =
-            LocalFileStore::gen_relative_path_for_partition(&uid);
-
-        let coordinator = self
-            .partition_coordinators
-            .get(&data_file_path)
-            .map(|entry| Arc::clone(entry.value()));
-        match coordinator {
-            None => {
-                warn!(
-                    "There is no cached data in localfile store for [{:?}]",
-                    &uid
-                );
-                Ok(Local(LocalDataIndex {
-                    index_data: Default::default(),
-                    data_file_len: 0,
-                }))
-            }
-            Some(partition_coordinator) => {
-                let local_disk = &partition_coordinator.disk;
-                if local_disk.is_corrupted()? {
-                    return Err(WorkerError::LOCAL_DISK_OWNED_BY_PARTITION_CORRUPTED(
-                        local_disk.root(),
-                    ));
-                }
-                let len = partition_coordinator.pointer.load(SeqCst);
-                let read_options = ReadOptions::default()
-                    .with_read_range(ReadRange::ALL)
-                    .with_io_mode(IoMode::BUFFER_IO);
-                let mut data = local_disk
-                    .read(&index_file_path, read_options)
-                    .instrument_await(format!(
-                        "reading index data from file: {:?}",
-                        &index_file_path
-                    ))
-                    .await?;
-                RPC_BATCH_DATA_BYTES_HISTOGRAM
-                    .with_label_values(&[
-                        &RPC_BATCH_BYTES_OPERATION::LOCALFILE_GET_INDEX.to_string()
-                    ])
-                    .observe(data.len() as f64);
-
-                // Detect inconsistent data
-                if self.conf.index_consistency_detection_enable && data.len() > INDEX_BLOCK_SIZE {
-                    data = DataBytes::Direct(data.freeze());
-                    if let Err(e) = LocalFileStore::detect_index_inconsistency(
-                        &data.get_direct(),
-                        len as i64,
-                        &local_disk.root(),
-                        &index_file_path,
-                        &data_file_path,
-                    ) {
-                        error!("Errors on detecting index inconsistency. err: {}", e);
-                    }
-                }
-
-                Ok(Local(LocalDataIndex {
-                    index_data: data,
-                    data_file_len: len as i64,
-                }))
-            }
+        let Some(handle) = self
+            .partition_handles
+            .get(&ctx.partition_id)
+            .map(|entry| Arc::clone(entry.value()))
+        else {
+            return Ok(Local(LocalDataIndex::default()));
+        };
+        let disk = &handle.disk;
+        if disk.is_corrupted()? {
+            return Err(WorkerError::LOCAL_DISK_OWNED_BY_PARTITION_CORRUPTED(
+                disk.root(),
+            ));
         }
+
+        let files = handle.files.list_readable_files()?;
+        let mut storage_ids = Vec::with_capacity(files.len());
+        let mut indexes = Vec::with_capacity(files.len());
+        let mut data_file_len = 0;
+        let mut index_bytes = 0;
+        for file in files {
+            let paths = file.to_paths()?;
+            let (data_len, index_len) = file.committed_lengths();
+            let options = ReadOptions::default()
+                .with_read_range(ReadRange::RANGE(0, index_len))
+                .with_io_mode(IoMode::BUFFER_IO);
+            let data = disk
+                .read(&paths.index_path, options)
+                .instrument_await(format!(
+                    "reading index data from file: {}",
+                    paths.index_path
+                ))
+                .await?
+                .freeze();
+            if data.len() as u64 != index_len {
+                return Err(anyhow!("Incomplete local index {}", paths.index_path).into());
+            }
+            if self.conf.index_consistency_detection_enable && data.len() >= INDEX_BLOCK_SIZE {
+                if let Err(e) = Self::detect_index_inconsistency(
+                    &data,
+                    data_len as i64,
+                    &disk.root(),
+                    &paths.index_path,
+                    &paths.data_path,
+                ) {
+                    error!("Errors on detecting index inconsistency. err: {}", e);
+                }
+            }
+
+            // Keep offsets relative to each file and IDs in the same order as the index bytes.
+            storage_ids.push(file.storage_id());
+            data_file_len += data_len as i64;
+            index_bytes += data.len();
+            indexes.push(data);
+        }
+        RPC_BATCH_DATA_BYTES_HISTOGRAM
+            .with_label_values(&[&RPC_BATCH_BYTES_OPERATION::LOCALFILE_GET_INDEX.to_string()])
+            .observe(index_bytes as f64);
+        let index_data = match indexes.len() {
+            0 => DataBytes::default(),
+            1 => DataBytes::Direct(indexes.pop().unwrap()),
+            _ => DataBytes::Composed(ComposedBytes::from(indexes, index_bytes)),
+        };
+        Ok(Local(LocalDataIndex {
+            index_data,
+            data_file_len,
+            storage_ids,
+        }))
     }
 
     async fn purge(&self, ctx: &PurgeDataContext) -> Result<()> {
@@ -667,20 +642,22 @@ impl Store for LocalFileStore {
         }
 
         let keys_to_delete: Vec<_> = self
-            .partition_coordinators
+            .partition_handles
             .iter()
-            .filter(|entry| entry.key().starts_with(&data_relative_dir_path))
-            .map(|entry| entry.key().to_string())
+            .filter(|entry| {
+                let uid = entry.key();
+                uid.app_id == app_id && shuffle_id_option.is_none_or(|id| uid.shuffle_id == id)
+            })
+            .map(|entry| entry.key().clone())
             .collect();
 
         for key in keys_to_delete {
-            let meta = self.partition_coordinators.remove(&key);
-            if let Some(x) = meta {
-                let p_lock = x.1.write_lock.lock().await;
-                let size = x.1.pointer.load(SeqCst);
+            if let Some((_, handle)) = self.partition_handles.remove(&key) {
+                let _lock = handle.write_lock.lock().await;
+                let size = handle.files.total_size();
                 ctx.app_stats.dec_localfile(size);
                 GAUGE_LOCAL_DISK_SERVICE_USED
-                    .with_label_values(&[&x.1.disk.root()])
+                    .with_label_values(&[&handle.disk.root()])
                     .sub(size as i64);
             }
         }
@@ -737,6 +714,7 @@ mod test {
     use crate::store::mem::buffer::MemBlockBatch;
     use crate::store::{Block, DataBytes, ResponseData, ResponseDataIndex, Store};
     use bytes::{Buf, Bytes, BytesMut};
+    use bytesize::ByteSize;
     use log::{error, info};
 
     #[test]
@@ -783,6 +761,7 @@ mod test {
                 partition_id: uid.clone(),
             }))?;
         assert_eq!(5, index.data_file_len);
+        assert_eq!(index.storage_ids, [0]);
         let mut index_bytes = index.index_data.freeze();
         assert_eq!(5 * INDEX_BLOCK_SIZE, index_bytes.len());
         for (offset, (block_id, task_id)) in [(9, 3), (8, 1), (1, 1), (2, 1), (3, 2)]
@@ -938,6 +917,85 @@ mod test {
     }
 
     #[test]
+    fn multi_partitions_read() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = LocalfileStoreConfig::new(vec![dir.path().display().to_string()]);
+        config.single_partition_file_size_threshold = Some(ByteSize::b(1));
+        config.write_concurrency_per_disk = 1;
+        config.direct_io_append_enable = true;
+        let store = LocalFileStore::from(config, RuntimeManager::default());
+        let app = ApplicationId::from("rotate");
+        let uid = PartitionUId::new(&app, 3, 7);
+        let stats = AppStats::default();
+        let write = |id, data: &'static [u8]| {
+            store.insert(WritingViewContext::new(
+                uid.clone(),
+                vec![Block {
+                    block_id: id,
+                    length: data.len() as i32,
+                    uncompress_length: data.len() as i32,
+                    crc: 0,
+                    data: Bytes::from_static(data),
+                    task_attempt_id: 0,
+                }],
+                stats.clone(),
+            ))
+        };
+        let index = || {
+            store.get_index(ReadingIndexViewContext {
+                partition_id: uid.clone(),
+            })
+        };
+        let read = |id, offset, len| {
+            store.get_data(
+                ReadingViewContext::new(
+                    uid.clone(),
+                    ReadingOptions::FILE_OFFSET_AND_LEN(offset, len),
+                    RpcType::GRPC,
+                )
+                .with_storage_id(id),
+            )
+        };
+        store.runtime_manager.wait(async {
+            write(1, b"abc").await?;
+            // Hold the next append after file selection but before either write.
+            let permit = store.local_disks[0].acquire_write_permit().await?;
+            let mut second = write(2, b"defg");
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            let ResponseDataIndex::Local(first) = index().await?;
+            assert_eq!(first.storage_ids, [0]);
+            assert_eq!(first.data_file_len, 3);
+            assert_eq!(read(0, 1, 2).await?.from_local().freeze(), &b"bc"[..]);
+            assert!(read(1, 0, 1).await.is_err());
+            assert!(read(0, 2, 2).await.is_err()); // Direct I/O padding is not data.
+            drop(permit);
+            second.await?;
+
+            let ResponseDataIndex::Local(both) = index().await?;
+            assert_eq!(both.storage_ids, [0, 1]);
+            assert_eq!(both.data_file_len, 7);
+            let mut bytes = both.index_data.freeze();
+            for id in [1, 2] {
+                let entry = IndexCodec::decode(bytes.split_to(INDEX_BLOCK_SIZE))?;
+                assert_eq!((entry.block_id, entry.offset), (id, 0));
+            }
+            assert_eq!(read(1, 1, 3).await?.from_local().freeze(), &b"efg"[..]);
+            assert_eq!(stats.snapshot().localfile_bytes, 7);
+            store
+                .purge(&PurgeDataContext::new(
+                    &PurgeReason::SHUFFLE_LEVEL_EXPLICIT_UNREGISTER(app.clone(), 3),
+                    stats.clone(),
+                ))
+                .await?;
+            assert!(!dir.path().join("rotate/3").exists());
+            assert_eq!(stats.snapshot().localfile_bytes, 0);
+            let ResponseDataIndex::Local(empty) = index().await?;
+            assert!(empty.storage_ids.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn purge_test() -> anyhow::Result<()> {
         let temp_dir = tempfile::tempdir().unwrap();
         let temp_path = temp_dir.path().to_str().unwrap().to_string();
@@ -968,7 +1026,7 @@ mod test {
         assert_eq!(
             true,
             runtime.wait(tokio::fs::try_exists(format!(
-                "{}/{}/{}/partition-{}.data",
+                "{}/{}/{}/partition-{}/0.data",
                 &temp_path, &app_id, shuffle_id_1, "0"
             )))?
         );
@@ -984,7 +1042,7 @@ mod test {
         assert_eq!(
             true,
             runtime.wait(tokio::fs::try_exists(format!(
-                "{}/{}/{}/partition-{}.data",
+                "{}/{}/{}/partition-{}/0.data",
                 &temp_path, &app_id, shuffle_id_2, "0"
             )))?
         );
@@ -1171,14 +1229,13 @@ mod test {
             local_store.insert(ctx.clone()).await?;
             assert_eq!(0, waiting.get());
 
-            let data_path = LocalFileStore::gen_relative_path_for_partition(&ctx.uid).0;
-            let write_lock = local_store
-                .partition_coordinators
-                .get(&data_path)
+            let handle = local_store
+                .partition_handles
+                .get(&ctx.uid)
                 .unwrap()
-                .write_lock
+                .value()
                 .clone();
-            let held_lock = write_lock.lock().await;
+            let held_lock = handle.write_lock.lock().await;
 
             let mut pending_insert = Box::pin(local_store.insert(ctx.clone()));
             assert!(futures::poll!(pending_insert.as_mut()).is_pending());
@@ -1374,8 +1431,8 @@ mod test {
         // case2: Illegal
         let data_file_len = 9;
         // create the index file in the dir of temp_path
-        let index_file_path = "app-1/patition-1.index";
-        let data_file_path = "app-1/partition-1.data";
+        let index_file_path = "app-1/0/partition-1/0.index";
+        let data_file_path = "app-1/0/partition-1/0.data";
 
         let abs_index_file_path = format!("{}/{}", &temp_path, index_file_path);
         let abs_data_file_path = format!("{}/{}", &temp_path, data_file_path);
