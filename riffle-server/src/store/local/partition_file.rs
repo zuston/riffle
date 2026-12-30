@@ -3,7 +3,6 @@ use crate::app_manager::request_context::StorageId;
 use anyhow::{anyhow, ensure, Context, Result};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// A data/index pair. Clones refer to the same committed lengths and state.
@@ -12,13 +11,35 @@ pub struct PartitionFile {
     inner: Arc<FileInner>,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct FileStats {
+    pub data_len: u64,
+    pub index_len: u64,
+}
+
+impl FileStats {
+    pub fn merge(&mut self, delta: &FileStats) {
+        self.data_len += delta.data_len;
+        self.index_len += delta.index_len;
+    }
+}
+
+impl From<(u64, u64)> for FileStats {
+    fn from(value: (u64, u64)) -> Self {
+        Self {
+            data_len: value.0,
+            index_len: value.1,
+        }
+    }
+}
+
 struct FileInner {
     storage_id: StorageId,
     uid: PartitionUId,
-    state: Mutex<FileState>,
     writable_func: Box<dyn Fn(u64) -> bool + Send + Sync>,
-    offset: AtomicU64,
-    index_len: AtomicU64,
+    // When both locks are needed, acquire state before file_stats.
+    state: Mutex<FileState>,
+    file_stats: Mutex<FileStats>,
 }
 
 impl PartitionFile {
@@ -31,10 +52,9 @@ impl PartitionFile {
             inner: Arc::new(FileInner {
                 uid,
                 storage_id,
-                state: Mutex::new(FileState::Active),
-                offset: AtomicU64::new(0),
-                index_len: AtomicU64::new(0),
                 writable_func: Box::new(writable_func),
+                state: Mutex::new(FileState::Active),
+                file_stats: Mutex::new(FileStats::default()),
             }),
         }
     }
@@ -43,14 +63,12 @@ impl PartitionFile {
         self.inner.storage_id
     }
 
-    pub fn offset(&self) -> u64 {
-        self.inner.offset.load(Ordering::Acquire)
+    pub fn data_len(&self) -> u64 {
+        self.inner.file_stats.lock().data_len
     }
 
-    /// Capture both lengths from the same append before doing any disk I/O.
-    pub fn committed_lengths(&self) -> (u64, u64) {
-        let _state = self.inner.state.lock();
-        (self.offset(), self.inner.index_len.load(Ordering::Relaxed))
+    pub fn file_stats(&self) -> FileStats {
+        self.inner.file_stats.lock().clone()
     }
 
     pub fn to_paths(&self) -> Result<FilePath> {
@@ -68,29 +86,19 @@ impl PartitionFile {
         })
     }
 
-    /// Advance both offsets after the data and index writes succeed.
-    pub fn incr_offset(&self, delta: u64, index_delta: u64) -> Result<()> {
+    /// Advance the committed lengths after the data and index writes succeed.
+    pub fn commit_write(&self, delta: FileStats) -> Result<()> {
         let mut state = self.inner.state.lock();
         ensure!(
             *state == FileState::Active,
             "partition file is no longer active"
         );
 
-        let next_offset = self
-            .offset()
-            .checked_add(delta)
-            .context("partition file offset overflow")?;
-        let index_len = self
-            .inner
-            .index_len
-            .load(Ordering::Relaxed)
-            .checked_add(index_delta)
-            .context("partition index length overflow")?;
-        if !(self.inner.writable_func)(next_offset) {
+        let mut stats = self.inner.file_stats.lock();
+        stats.merge(&delta);
+        if !(self.inner.writable_func)(stats.data_len) {
             *state = FileState::Pending;
         }
-        self.inner.index_len.store(index_len, Ordering::Relaxed);
-        self.inner.offset.store(next_offset, Ordering::Release);
         Ok(())
     }
 
@@ -101,7 +109,7 @@ impl PartitionFile {
 
     pub fn is_readable(&self) -> bool {
         let state = self.inner.state.lock();
-        self.offset() > 0 && matches!(*state, FileState::Active | FileState::Pending)
+        self.data_len() > 0 && matches!(*state, FileState::Active | FileState::Pending)
     }
 }
 
@@ -141,13 +149,13 @@ impl PartitionFiles {
         storage_id: StorageId,
         threshold: Option<u64>,
     ) -> PartitionFile {
-        PartitionFile::new(uid.clone(), storage_id, move |offset| {
-            threshold.is_none_or(|limit| offset < limit)
+        PartitionFile::new(uid.clone(), storage_id, move |data_len| {
+            threshold.is_none_or(|limit| data_len < limit)
         })
     }
 
     /// The caller holds the partition's async write lock from selection through
-    /// both disk appends and incr_offset. The list lock only protects rotation.
+    /// both disk appends and `commit_write`. The list lock only protects rotation.
     pub fn get_writable_file(&self) -> Result<PartitionFile> {
         let mut files = self.files.write();
         let last = files.last().context("partition has no files")?;
@@ -191,7 +199,7 @@ impl PartitionFiles {
     }
 
     pub fn total_size(&self) -> u64 {
-        self.files.read().iter().map(PartitionFile::offset).sum()
+        self.files.read().iter().map(PartitionFile::data_len).sum()
     }
 }
 
@@ -213,33 +221,33 @@ mod tests {
         assert_eq!(files.total_size(), 0);
 
         let index_size = INDEX_BLOCK_SIZE as u64;
-        first.incr_offset(4, index_size)?;
+        first.commit_write((4, index_size).into())?;
         let current = files.get_writable_file()?;
         assert_eq!(current.storage_id(), 0);
-        assert_eq!(current.offset(), 4);
-        current.incr_offset(6, index_size)?;
+        assert_eq!(current.data_len(), 4);
+        current.commit_write((6, index_size).into())?;
         assert!(!first.is_active());
         assert!(first.is_readable());
-        assert!(first.incr_offset(1, index_size).is_err());
-        assert_eq!(first.committed_lengths(), (10, 2 * index_size));
+        assert!(first.commit_write((1, index_size).into()).is_err());
+        assert_eq!(first.file_stats(), FileStats::from((10, 2 * index_size)));
 
         let next = files.get_writable_file()?;
         assert_eq!(next.storage_id(), 1);
-        assert_eq!(next.offset(), 0);
+        assert_eq!(next.data_len(), 0);
         assert_eq!(files.list_readable_files()?.len(), 1);
-        assert_eq!(files.get_readable_file(0)?.offset(), 10);
+        assert_eq!(files.get_readable_file(0)?.data_len(), 10);
         assert!(files.get_readable_file(1).is_err());
-        next.incr_offset(3, index_size)?;
-        assert_eq!(next.committed_lengths(), (3, index_size));
+        next.commit_write((3, index_size).into())?;
+        assert_eq!(next.file_stats(), FileStats::from((3, index_size)));
         assert!(next.is_active());
-        assert_eq!(files.get_readable_file(1)?.offset(), 3);
+        assert_eq!(files.get_readable_file(1)?.data_len(), 3);
         assert!(files.get_readable_file(2).is_err());
         assert_eq!(files.total_size(), 13);
 
         let readable: Vec<_> = files
             .list_readable_files()?
             .iter()
-            .map(|file| (file.storage_id(), file.offset()))
+            .map(|file| (file.storage_id(), file.data_len()))
             .collect();
         assert_eq!(readable, [(0, 10), (1, 3)]);
         Ok(())

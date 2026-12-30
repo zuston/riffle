@@ -53,7 +53,7 @@ use crate::runtime::manager::RuntimeManager;
 use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
 use crate::store::local::delegator::LocalDiskDelegator;
 use crate::store::local::options::{CreateOptions, WriteOptions};
-use crate::store::local::partition_file::{FilePath, PartitionFiles};
+use crate::store::local::partition_file::{FilePath, FileStats, PartitionFiles};
 use crate::store::local::read_options::{AheadOptions, IoMode, ReadOptions, ReadRange};
 use crate::store::local::{LocalDiskStorage, LocalIO, LocalfileStoreStat};
 use crate::util;
@@ -276,7 +276,7 @@ impl LocalFileStore {
             data_path: data_file_path,
             index_path: index_file_path,
         } = file.to_paths()?;
-        let next_offset = file.offset();
+        let next_offset = file.data_len();
         let shuffle_file_format = self.as_format(blocks, next_offset as i64)?;
         let options = if self.direct_io_append_enable {
             WriteOptions::with_append_of_direct_io(shuffle_file_format.data, next_offset)
@@ -329,7 +329,8 @@ impl LocalFileStore {
             ))
             .await?;
 
-        file.incr_offset(shuffle_file_format.len as u64, index_bytes_len as u64)?;
+        // commit the partition file stats
+        file.commit_write((shuffle_file_format.len as u64, index_bytes_len as u64).into())?;
         TOTAL_LOCALFILE_USED.inc_by(shuffle_file_format.len as u64);
         GAUGE_LOCAL_DISK_SERVICE_USED
             .with_label_values(&[&local_disk.root()])
@@ -489,7 +490,7 @@ impl Store for LocalFileStore {
                 }
 
                 let file = handle.files.get_readable_file(ctx.storage_id)?;
-                let data_len = file.offset();
+                let data_len = file.data_len();
                 if offset + len > data_len {
                     return Err(anyhow!(
                         "Read offset {offset} length {len} exceeds file {} size {data_len} for {uid}",
@@ -578,7 +579,10 @@ impl Store for LocalFileStore {
         let mut index_bytes = 0;
         for file in files {
             let paths = file.to_paths()?;
-            let (data_len, index_len) = file.committed_lengths();
+            let FileStats {
+                data_len,
+                index_len,
+            } = file.file_stats();
             let options = ReadOptions::default()
                 .with_read_range(ReadRange::RANGE(0, index_len))
                 .with_io_mode(IoMode::BUFFER_IO);
