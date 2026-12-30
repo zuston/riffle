@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -20,14 +21,15 @@ use riffle_coordinator::coordinator::Coordinator;
 use riffle_server::app_manager::application_identifier::ApplicationId;
 use riffle_server::config::{Config, RuntimeConfig, S3StoreConfig, StorageType};
 use riffle_server::grpc::protobuf::uniffle::{
-    shuffle_server_client::ShuffleServerClient, ListRemoteFileSetRequest, StatusCode,
+    shuffle_server_client::ShuffleServerClient, GetLocalShuffleIndexRequest,
+    ListRemoteFileSetRequest, StatusCode,
 };
 use riffle_server::server::Server;
 use s3s::auth::SimpleAuth;
 use s3s::service::S3ServiceBuilder;
 use s3s_fs::FileSystem;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Mutex};
 use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::TcpListenerStream;
 
@@ -39,12 +41,29 @@ const REGION: &str = "us-east-1";
 const SPILL_BYTES: u64 = 128;
 const S3_SPILL_BYTES: u64 = 512;
 
+#[derive(Clone, Copy)]
+enum SpillMode {
+    Direct,
+    Async,
+}
+
 #[tokio::test]
 async fn memory_localfile_s3_test() -> Result<()> {
+    run_s3_test(SpillMode::Direct).await
+}
+
+#[tokio::test]
+async fn memory_localfile_s3_test_async_spill() -> Result<()> {
+    run_s3_test(SpillMode::Async).await
+}
+
+async fn run_s3_test(mode: SpillMode) -> Result<()> {
+    // Each cluster has its own S3 endpoint, but OpenDAL reads it from the process environment.
+    static S3_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+    let _guard = S3_TEST_LOCK.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
 
-    // This test has a dedicated process. Configure OpenDAL before starting other tasks.
     env::set_var("WORKER_IP", "127.0.0.1");
     env::set_var("AWS_ENDPOINT_URL_S3", &endpoint);
     env::set_var("AWS_ACCESS_KEY_ID", ACCESS_KEY);
@@ -70,7 +89,7 @@ async fn memory_localfile_s3_test() -> Result<()> {
             result.context("serving S3 requests")?;
             bail!("S3 server stopped before the test finished")
         }
-        result = timeout(Duration::from_secs(45), write_read(&direct_s3_client)) => {
+        result = timeout(Duration::from_secs(45), write_read(&direct_s3_client, mode)) => {
             result.context("MEMORY_LOCALFILE_S3 <write + read> timed out")?
         }
     }
@@ -92,7 +111,7 @@ async fn serve_s3(listener: TcpListener) -> Result<()> {
     Ok(())
 }
 
-async fn start_cluster(local_path: String) -> Result<(Coordinator, Server)> {
+async fn start_cluster(local_path: String, mode: SpillMode) -> Result<(Coordinator, Server)> {
     let coordinator = Coordinator::start(CoordinatorConfig {
         grpc_port: 0,
         http_port: 0,
@@ -121,7 +140,25 @@ async fn start_cluster(local_path: String) -> Result<(Coordinator, Server)> {
         io_timeout_sec: 5,
     });
     config.hybrid_store.memory_single_buffer_max_spill_size = Some(format!("{SPILL_BYTES}B"));
-    config.hybrid_store.memory_spill_to_cold_threshold_size = Some(format!("{S3_SPILL_BYTES}B"));
+    match mode {
+        SpillMode::Direct => {
+            config.hybrid_store.memory_spill_to_cold_threshold_size =
+                Some(format!("{S3_SPILL_BYTES}B"));
+        }
+        SpillMode::Async => {
+            config.hybrid_store.memory_spill_to_cold_threshold_size = None;
+            let local = config
+                .localfile_store
+                .as_mut()
+                .context("missing local store")?;
+            local.single_partition_file_size_threshold = Some(
+                format!("{S3_SPILL_BYTES}B")
+                    .parse()
+                    .map_err(anyhow::Error::msg)?,
+            );
+            local.async_spill = Some(Default::default());
+        }
+    }
     let server = Server::start(config).await?;
     while coordinator.cluster_manager().list_available(&[]).is_empty() {
         sleep(Duration::from_millis(50)).await;
@@ -130,14 +167,14 @@ async fn start_cluster(local_path: String) -> Result<(Coordinator, Server)> {
     Ok((coordinator, server))
 }
 
-async fn write_read(direct_s3_client: &aws_sdk_s3::Client) -> Result<()> {
+async fn write_read(direct_s3_client: &aws_sdk_s3::Client, mode: SpillMode) -> Result<()> {
     direct_s3_client
         .create_bucket()
         .bucket(BUCKET)
         .send()
         .await?;
     let local_dir = tempfile::tempdir()?;
-    let (coordinator, server) = start_cluster(local_dir.path().display().to_string()).await?;
+    let (coordinator, server) = start_cluster(local_dir.path().display().to_string(), mode).await?;
     let quorum = format!("127.0.0.1:{}", coordinator.grpc_addr().port());
     let service = ManagerRpcService::new();
     let manager = service
@@ -162,10 +199,18 @@ async fn write_read(direct_s3_client: &aws_sdk_s3::Client) -> Result<()> {
             .await
     });
 
-    let result = write_and_read(endpoint, &manager, &server, direct_s3_client).await;
+    let local_app_dir = local_dir.path().join(APP_ID);
+    let result = do_write_and_read(
+        endpoint,
+        &manager,
+        &server,
+        direct_s3_client,
+        mode,
+        &local_app_dir,
+    )
+    .await;
     manager.close().await?;
     // App cleanup runs asynchronously after unregistration.
-    let local_app_dir = local_dir.path().join(APP_ID);
     while local_app_dir.try_exists()?
         || !direct_s3_client
             .list_objects_v2()
@@ -184,20 +229,23 @@ async fn write_read(direct_s3_client: &aws_sdk_s3::Client) -> Result<()> {
     result
 }
 
-async fn write_and_read(
+async fn do_write_and_read(
     endpoint: Endpoint,
     manager: &ShuffleManager,
     server: &Server,
     s3_client: &aws_sdk_s3::Client,
+    mode: SpillMode,
+    local_app_dir: &Path,
 ) -> Result<()> {
-    // Keep the spills on opposite sides of the S3 threshold after LZ4 compression.
-    // The same partition has one local spill, two S3 objects and an in-memory tail.
+    // The first two blocks exceed 512 B after compression. Each goes straight to S3
+    // or fills a local file first. The last two stay on disk and in memory respectively.
     let mut expected = vec![
-        (0..=255u8).collect::<Bytes>(),
-        (0..512u16).flat_map(u16::to_le_bytes).collect(),
+        (0..512u16).flat_map(u16::to_le_bytes).collect::<Bytes>(),
         (0..512u16).rev().flat_map(u16::to_le_bytes).collect(),
+        (0..=255u8).collect(),
         Bytes::from_static(b"in memory"),
     ];
+    let apps = server.app_manager();
     for (map_id, data) in expected.iter().enumerate() {
         let mut writer = ShuffleWriter::new(
             APP_ID.into(),
@@ -214,16 +262,31 @@ async fn write_and_read(
         .await?;
         writer.write(0, data.clone()).await?;
         writer.finish().await?;
+        // Commit each memory spill before starting the next mapper so file IDs are deterministic.
+        while apps.store_memory_spill_event_num()? != 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
     }
 
-    let apps = server.app_manager();
-    while apps.store_memory_spill_event_num()? != 0 {
-        sleep(Duration::from_millis(20)).await;
-    }
-    let stats = apps
+    let app = apps
         .get_app(&ApplicationId::from(APP_ID))
-        .context("missing shuffle app")?
-        .stats_snapshot();
+        .context("missing shuffle app")?;
+    if matches!(mode, SpillMode::Async) {
+        // The local spill callback decrements localfile_bytes after deleting data and index.
+        timeout(Duration::from_secs(15), async {
+            while app.stats_snapshot().localfile_bytes > S3_SPILL_BYTES {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "local files did not finish spilling: {:?}",
+                app.stats_snapshot()
+            )
+        })?;
+    }
+    let stats = app.stats_snapshot();
     ensure!(
         (1..=SPILL_BYTES).contains(&stats.memory_bytes)
             && (SPILL_BYTES + 1..=S3_SPILL_BYTES).contains(&stats.localfile_bytes)
@@ -252,6 +315,35 @@ async fn write_and_read(
     let mut worker =
         ShuffleServerClient::connect(format!("http://127.0.0.1:{}", server.config().grpc_port))
             .await?;
+    let index = worker
+        .get_local_shuffle_index(GetLocalShuffleIndexRequest {
+            app_id: APP_ID.into(),
+            shuffle_id: shuffle_id as i32,
+            partition_id: 0,
+            partition_num: 1,
+            partition_num_per_range: 1,
+        })
+        .await?
+        .into_inner();
+    let remaining_id = match mode {
+        SpillMode::Direct => 0,
+        SpillMode::Async => 2,
+    };
+    ensure!(
+        index.status == StatusCode::Success as i32,
+        "{}",
+        index.ret_msg
+    );
+    assert_eq!(index.storage_ids, [remaining_id]);
+    assert_eq!(index.data_file_len, stats.localfile_bytes as i64);
+    let partition = local_app_dir.join(format!("{shuffle_id}/partition-0"));
+    for id in 0..=remaining_id {
+        for ext in ["data", "index"] {
+            let path = partition.join(format!("{id}.{ext}"));
+            assert_eq!(path.try_exists()?, id == remaining_id, "{}", path.display());
+        }
+    }
+
     let listing = worker
         .list_remote_file_set(ListRemoteFileSetRequest {
             app_id: APP_ID.into(),
@@ -279,6 +371,14 @@ async fn write_and_read(
     ensure!(
         listed_keys == relative_keys,
         "expected {relative_keys:?}, got {listed_keys:?}"
+    );
+    assert_eq!(
+        listing
+            .files
+            .iter()
+            .map(|file| file.data_length)
+            .sum::<i64>(),
+        stats.object_bytes as i64
     );
 
     let reader = ShuffleReader::new(
