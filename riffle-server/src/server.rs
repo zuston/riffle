@@ -71,7 +71,7 @@ impl Server {
             &storage,
             &reconf_manager,
         );
-        storage.with_app_manager(&app_manager);
+        storage.with_app_manager(&app_manager)?;
         let _ = APP_MANAGER_REF.set(app_manager.clone());
 
         let health_service =

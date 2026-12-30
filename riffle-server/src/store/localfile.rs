@@ -20,7 +20,7 @@ use crate::app_manager::request_context::{
     AcquireTicketContext, PurgeDataContext, ReadingIndexViewContext, ReadingOptions,
     ReadingViewContext, RegisterAppContext, ReleaseTicketContext, RpcType, WritingViewContext,
 };
-use crate::config::{LocalfileStoreConfig, StorageType, UrpcNetEngine};
+use crate::config::{FileSpillOptions, LocalfileStoreConfig, StorageType, UrpcNetEngine};
 use crate::error::WorkerError;
 use crate::metric::{
     GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER, GAUGE_LOCAL_DISK_SERVICE_USED,
@@ -50,18 +50,16 @@ use crate::app_manager::partition_identifier::PartitionUId;
 use crate::composed_bytes::ComposedBytes;
 use crate::ddashmap::DDashMap;
 use crate::runtime::manager::RuntimeManager;
-use crate::store::hybrid::PersistentStore;
 use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
 use crate::store::local::delegator::LocalDiskDelegator;
 use crate::store::local::options::{CreateOptions, WriteOptions};
 use crate::store::local::partition_file::{FilePath, PartitionFile, PartitionFiles};
-use crate::store::local::partition_file_spill::{
-    FileSpillManager, FileSpillManagerRef, LocalSpillHandler,
-};
+use crate::store::local::partition_file_spill::FileSpillManagerRef;
 use crate::store::local::read_options::{AheadOptions, IoMode, ReadOptions, ReadRange};
 use crate::store::local::{LocalDiskStorage, LocalIO, LocalfileStoreStat};
 use crate::util;
 use dashmap::mapref::entry::Entry;
+use once_cell::sync::OnceCell;
 use prometheus::IntGauge;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -94,8 +92,7 @@ pub struct LocalFileStore {
     runtime_manager: RuntimeManager,
     partition_handles: DDashMap<PartitionUId, Arc<LocalPartitionHandle>>,
 
-    // localfile spill manager
-    spill_manager: Option<FileSpillManagerRef>,
+    spill_manager: OnceCell<FileSpillManagerRef>,
 
     // just control whether to use the direct_io for append operations.
     // for the read, this is determined by the client side.
@@ -114,7 +111,7 @@ impl LocalFileStore {
     pub fn new(local_disks: Vec<String>) -> Self {
         let mut config = LocalfileStoreConfig::new(local_disks);
         config.direct_io_append_enable = false;
-        Self::from(config, RuntimeManager::default(), None)
+        Self::from(config, RuntimeManager::default())
     }
 
     pub fn stat(&self) -> Result<LocalfileStoreStat> {
@@ -126,27 +123,22 @@ impl LocalFileStore {
         Ok(LocalfileStoreStat { stats })
     }
 
-    pub fn from(
-        localfile_config: LocalfileStoreConfig,
-        runtime_manager: RuntimeManager,
-        remote_store: Option<Arc<dyn PersistentStore>>,
-    ) -> Self {
-        let threshold = localfile_config.single_partition_file_size_threshold;
-        let spill_manager = match (localfile_config.async_spill, remote_store, threshold) {
-            (None, ..) => None,
-            (Some(options), Some(remote), Some(_)) => {
-                let handler = Arc::new(LocalSpillHandler::new(remote));
-                Some(
-                    FileSpillManager::new(&runtime_manager, options, handler)
-                        .expect("Invalid localfile_store.async_spill configuration"),
-                )
-            }
-            _ => {
-                warn!("Local async spill disabled, requires a remote store and single_partition_file_size_threshold");
-                None
-            }
-        };
+    pub(super) fn spill_options(&self) -> Option<FileSpillOptions> {
+        let options = self.conf.async_spill?;
+        if self.conf.single_partition_file_size_threshold.is_none() {
+            warn!("Local async spill disabled, requires single_partition_file_size_threshold");
+            return None;
+        }
+        Some(options)
+    }
 
+    pub(super) fn set_spill_manager(&self, manager: FileSpillManagerRef) -> Result<()> {
+        self.spill_manager
+            .set(manager)
+            .map_err(|_| anyhow!("Local file spill manager already initialized"))
+    }
+
+    pub fn from(localfile_config: LocalfileStoreConfig, runtime_manager: RuntimeManager) -> Self {
         let mut local_disk_instances = vec![];
         for path in &localfile_config.data_paths {
             GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER.with_label_values(&[path]);
@@ -185,7 +177,7 @@ impl LocalFileStore {
             min_number_of_available_disks,
             runtime_manager,
             partition_handles: DDashMap::default(),
-            spill_manager,
+            spill_manager: OnceCell::new(),
             direct_io_append_enable: localfile_config.direct_io_append_enable,
             conf: localfile_config,
         }
@@ -381,7 +373,7 @@ impl LocalFileStore {
     }
 
     fn trigger_spill(&self, file: PartitionFile) {
-        let Some(spill_manager) = &self.spill_manager else {
+        let Some(spill_manager) = self.spill_manager.get() else {
             return;
         };
         if file.is_active() {
@@ -766,22 +758,19 @@ mod test {
     use crate::app_manager::application_identifier::ApplicationId;
     use crate::app_manager::partition_identifier::PartitionUId;
     use crate::app_manager::purge_event::PurgeReason;
-    use crate::app_manager::{AppManager, APP_MANAGER_REF};
-    use crate::config::{
-        Config, FileSpillOptions, LocalfileStoreConfig, RuntimeConfig, StorageType, UrpcNetEngine,
-    };
-    use crate::config_reconfigure::ReconfigurableConfManager;
+    use crate::config::{FileSpillOptions, LocalfileStoreConfig, StorageType, UrpcNetEngine};
     use crate::error::WorkerError;
     use crate::metric::{
         GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER, GAUGE_LOCAL_DISK_SERVICE_USED,
     };
     use crate::runtime::manager::RuntimeManager;
-    use crate::storage::StorageService;
     use crate::store::index_codec::{IndexBlock, IndexCodec, INDEX_BLOCK_SIZE};
+    use crate::store::local::partition_file_spill::{FileSpillManager, LocalSpillHandler};
     use crate::store::local::read_options::IoMode;
     use crate::store::local::LocalDiskStorage;
     use crate::store::mem::buffer::MemBlockBatch;
     use crate::store::spill::spill_test::mock::MockStore;
+    use crate::store::spill::spill_test::tests::local_spill_runtime;
     use crate::store::{Block, DataBytes, ResponseData, ResponseDataIndex, Store};
     use bytes::{Buf, Bytes, BytesMut};
     use bytesize::ByteSize;
@@ -993,7 +982,7 @@ mod test {
         config.single_partition_file_size_threshold = Some(ByteSize::b(1));
         config.write_concurrency_per_disk = 1;
         config.direct_io_append_enable = true;
-        let store = LocalFileStore::from(config, RuntimeManager::default(), None);
+        let store = LocalFileStore::from(config, RuntimeManager::default());
         let app = ApplicationId::from("rotate");
         let uid = PartitionUId::new(&app, 3, 7);
         let stats = AppStats::default();
@@ -1075,25 +1064,10 @@ mod test {
 
     impl AsyncSpillTest {
         fn new(app_id: &str, remote: MockStore) -> anyhow::Result<Self> {
-            // The upload handler looks up the registered app's stats through APP_MANAGER_REF.
-            let apps = APP_MANAGER_REF.get_or_try_init(|| -> anyhow::Result<_> {
-                let config = Config::create_simple_config();
-                let runtime = RuntimeManager::from(RuntimeConfig {
-                    read_thread_num: 1,
-                    localfile_write_thread_num: 1,
-                    remote_store_thread_num: 1,
-                    http_thread_num: 1,
-                    default_thread_num: 1,
-                    dispatch_thread_num: 1,
-                    read_ahead_thread_number: 1,
-                });
-                let reconf = ReconfigurableConfManager::new(&config, None)?;
-                let storage = StorageService::init(&runtime, &config, &reconf)?;
-                Ok(AppManager::get_ref(runtime, config, &storage, &reconf))
-            })?;
-            let uid = PartitionUId::new(&ApplicationId::from(app_id), 3, 7);
-            apps.register(app_id.to_owned(), uid.shuffle_id, Default::default())?;
-            let stats = apps.get_app(&uid.app_id).unwrap().stats();
+            let runtime = local_spill_runtime();
+            let app_id = ApplicationId::from(app_id);
+            let uid = PartitionUId::new(&app_id, 3, 7);
+            let stats = AppStats::default();
 
             let dir = tempfile::tempdir()?;
             let mut config = LocalfileStoreConfig::new(vec![dir.path().display().to_string()]);
@@ -1104,7 +1078,17 @@ mod test {
                 retry_interval_ms: 10,
             });
             let remote = Arc::new(remote);
-            let store = LocalFileStore::from(config, apps.runtime_manager(), Some(remote.clone()));
+            let store = LocalFileStore::from(config, runtime.clone());
+            let app_stats = stats.clone();
+            let handler = Arc::new(LocalSpillHandler::new(
+                remote.clone(),
+                Box::new(move |id| (id == &app_id).then(|| app_stats.clone())),
+            ));
+            store.set_spill_manager(FileSpillManager::new(
+                &runtime,
+                store.spill_options().unwrap(),
+                handler,
+            )?)?;
             Ok(Self {
                 dir,
                 store,
@@ -1178,8 +1162,7 @@ mod test {
             self.store
                 .purge(&PurgeDataContext::new(&reason, self.stats.clone()))
                 .await?;
-            self.assert_local(&[]).await?;
-            APP_MANAGER_REF.get().unwrap().purge(&reason).await
+            self.assert_local(&[]).await
         }
     }
 
@@ -1193,8 +1176,8 @@ mod test {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn async_spill_test() -> anyhow::Result<()> {
+    #[test]
+    fn async_spill_test() -> anyhow::Result<()> {
         let blocked = Arc::new(AtomicBool::new(true));
         let remote = MockStore::new(
             StorageType::HDFS,
@@ -1203,25 +1186,28 @@ mod test {
             Some(blocked.clone()),
         );
         let mut test = AsyncSpillTest::new("async-spill", remote)?;
-        test.write(1, b"aa").await?;
-        test.assert_local(&[(0, b"aa")]).await?;
-        assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 0);
+        let runtime = test.store.runtime_manager.clone();
+        runtime.wait(async {
+            test.write(1, b"aa").await?;
+            test.assert_local(&[(0, b"aa")]).await?;
+            assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 0);
 
-        test.write(2, b"bb").await?;
-        wait_for_spill(|| test.remote.inner.insert_ops.load(SeqCst) > 0).await?;
-        test.assert_local(&[(0, b"aabb")]).await?;
-        test.write(3, b"cc").await?;
-        test.assert_local(&[(0, b"aabb"), (1, b"cc")]).await?;
+            test.write(2, b"bb").await?;
+            wait_for_spill(|| test.remote.inner.insert_ops.load(SeqCst) > 0).await?;
+            test.assert_local(&[(0, b"aabb")]).await?;
+            test.write(3, b"cc").await?;
+            test.assert_local(&[(0, b"aabb"), (1, b"cc")]).await?;
 
-        blocked.store(false, SeqCst);
-        test.shutdown().await?;
-        assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 1);
-        test.assert_local(&[(1, b"cc")]).await?;
-        test.purge().await
+            blocked.store(false, SeqCst);
+            test.shutdown().await?;
+            assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 1);
+            test.assert_local(&[(1, b"cc")]).await?;
+            test.purge().await
+        })
     }
 
-    #[tokio::test]
-    async fn async_spill_failed_test() -> anyhow::Result<()> {
+    #[test]
+    fn async_spill_failed_test() -> anyhow::Result<()> {
         let remote = MockStore::new(
             StorageType::HDFS,
             &Arc::new(AtomicBool::new(true)),
@@ -1229,30 +1215,33 @@ mod test {
             None,
         );
         let mut test = AsyncSpillTest::new("async-spill-failed", remote)?;
-        test.write(1, b"aabb").await?;
-        wait_for_spill(|| test.remote.inner.insert_fail_ops.load(SeqCst) >= 3).await?;
-        test.assert_local(&[(0, b"aabb")]).await?;
-        test.write(2, b"cc").await?;
-        test.shutdown().await?;
-        assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 3);
-        assert_eq!(test.remote.inner.insert_fail_ops.load(SeqCst), 3);
-        test.assert_local(&[(0, b"aabb"), (1, b"cc")]).await?;
-        let failed = test
-            .store
-            .partition_handles
-            .get(&test.uid)
-            .unwrap()
-            .files
-            .get_readable_file(0)?;
-        assert!(
-            !failed.mark_upload(),
-            "Exhausted file was eligible for another upload"
-        );
-        assert!(
-            !failed.complete_upload(false),
-            "Upload was still in progress"
-        );
-        test.purge().await
+        let runtime = test.store.runtime_manager.clone();
+        runtime.wait(async {
+            test.write(1, b"aabb").await?;
+            wait_for_spill(|| test.remote.inner.insert_fail_ops.load(SeqCst) >= 3).await?;
+            test.assert_local(&[(0, b"aabb")]).await?;
+            test.write(2, b"cc").await?;
+            test.shutdown().await?;
+            assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 3);
+            assert_eq!(test.remote.inner.insert_fail_ops.load(SeqCst), 3);
+            test.assert_local(&[(0, b"aabb"), (1, b"cc")]).await?;
+            let failed = test
+                .store
+                .partition_handles
+                .get(&test.uid)
+                .unwrap()
+                .files
+                .get_readable_file(0)?;
+            assert!(
+                !failed.mark_upload(),
+                "Exhausted file was eligible for another upload"
+            );
+            assert!(
+                !failed.complete_upload(false),
+                "Upload was still in progress"
+            );
+            test.purge().await
+        })
     }
 
     #[test]
@@ -1527,7 +1516,7 @@ mod test {
         let mut config = LocalfileStoreConfig::new(vec![temp_path]);
         config.write_concurrency_per_disk = 1;
 
-        let local_store = LocalFileStore::from(config, RuntimeManager::default(), None);
+        let local_store = LocalFileStore::from(config, RuntimeManager::default());
         let runtime = local_store.runtime_manager.clone();
         let local_disk = local_store.local_disks[0].clone();
 
@@ -1581,7 +1570,7 @@ mod test {
         let mut config = LocalfileStoreConfig::new(vec![temp_path]);
         config.direct_io_append_enable = true;
 
-        let local_store = LocalFileStore::from(config, RuntimeManager::default(), None);
+        let local_store = LocalFileStore::from(config, RuntimeManager::default());
         let runtime = local_store.runtime_manager.clone();
         let uid = PartitionUId::new(&Default::default(), 0, 0);
 

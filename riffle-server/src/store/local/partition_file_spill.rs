@@ -1,15 +1,16 @@
 use super::partition_file::PartitionFile;
 use super::read_options::{ReadOptions, ReadRange};
 use super::LocalIO;
+use crate::app_manager::app_stats::AppStats;
+use crate::app_manager::application_identifier::ApplicationId;
 use crate::app_manager::request_context::{WritingData, WritingViewContext};
-use crate::app_manager::APP_MANAGER_REF;
 use crate::config::FileSpillOptions;
 use crate::error::WorkerError;
 use crate::runtime::manager::RuntimeManager;
 use crate::store::hybrid::PersistentStore;
 use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
 use crate::store::Block;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use async_channel::{Sender, TrySendError};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -101,13 +102,19 @@ impl FileSpillManager {
     }
 }
 
+type GetAppStatsFunc = Box<dyn Fn(&ApplicationId) -> Option<AppStats> + Send + Sync>;
+
 pub(crate) struct LocalSpillHandler {
     remote_store: Arc<dyn PersistentStore>,
+    get_app_stats_func: GetAppStatsFunc,
 }
 
 impl LocalSpillHandler {
-    pub fn new(remote_store: Arc<dyn PersistentStore>) -> Self {
-        Self { remote_store }
+    pub fn new(remote_store: Arc<dyn PersistentStore>, get_app_stats: GetAppStatsFunc) -> Self {
+        Self {
+            remote_store,
+            get_app_stats_func: get_app_stats,
+        }
     }
 
     async fn read_committed(file: &PartitionFile, path: &str, len: u64) -> Result<Bytes> {
@@ -164,11 +171,8 @@ impl FileSpillHandler for LocalSpillHandler {
         ensure!(!file.is_active(), "Cannot spill an active partition file");
 
         let uid = file.uid();
-        let app = APP_MANAGER_REF
-            .get()
-            .context("AppManager is unavailable for local file spill")?
-            .get_app(&uid.app_id)
-            .ok_or(WorkerError::APP_HAS_BEEN_PURGED)?;
+        let app_stats =
+            (self.get_app_stats_func)(&uid.app_id).ok_or(WorkerError::APP_HAS_BEEN_PURGED)?;
 
         let paths = file.to_paths()?;
         let stats = file.file_stats();
@@ -185,7 +189,7 @@ impl FileSpillHandler for LocalSpillHandler {
             uid: uid.clone(),
             data_blocks: WritingData::Owned(blocks),
             data_size: stats.get_data_len(),
-            app_stats: app.stats(),
+            app_stats,
         };
         self.remote_store.insert(ctx).await?;
         Ok(())
@@ -211,11 +215,8 @@ impl FileSpillHandler for LocalSpillHandler {
         io.delete(&paths.data_path).await?;
 
         let size = file.file_stats().get_data_len();
-        if let Some(app) = APP_MANAGER_REF
-            .get()
-            .and_then(|manager| manager.get_app(&file.uid().app_id))
-        {
-            app.stats().dec_localfile(size);
+        if let Some(stats) = (self.get_app_stats_func)(&file.uid().app_id) {
+            stats.dec_localfile(size);
         }
         GAUGE_LOCAL_DISK_SERVICE_USED
             .with_label_values(&[&io.root()])
@@ -227,7 +228,6 @@ impl FileSpillHandler for LocalSpillHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app_manager::application_identifier::ApplicationId;
     use crate::app_manager::partition_identifier::PartitionUId;
     use crate::config::LocalfileStoreConfig;
     use crate::store::local::delegator::LocalDiskDelegator;
