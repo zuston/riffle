@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
@@ -13,26 +13,74 @@ use super::read_handler::{PartitionReadContext, ReadHandler, READ_BATCH_BYTES};
 use crate::rpc_client::{call, ensure_attempt_success, request, retry};
 
 type StorageId = i32;
-struct FileIndex(StorageId, IndexBlock);
 
-pub(super) struct LocalfileReadHandler<'a> {
-    context: PartitionReadContext<'a>,
-    expected_block_ids: HashSet<i64>,
-    file_indexes: Vec<FileIndex>,
-    index_read_pointer: usize,
+struct ReadRange {
+    storage_id: StorageId,
+    offset: i64,
+    length: i32,
+    blocks: Vec<IndexBlock>,
 }
 
-impl<'a> LocalfileReadHandler<'a> {
-    pub fn new(context: PartitionReadContext<'a>, block_ids: HashSet<i64>) -> Self {
+impl ReadRange {
+    fn new(storage_id: StorageId, block: IndexBlock) -> Self {
         Self {
-            context,
-            expected_block_ids: block_ids,
-            file_indexes: Default::default(),
-            index_read_pointer: 0,
+            storage_id,
+            offset: block.offset,
+            length: block.length,
+            blocks: vec![block],
         }
     }
 
-    async fn read_index(&mut self) -> Result<Vec<FileIndex>> {
+    fn can_merge(&self, storage_id: StorageId, block: &IndexBlock) -> bool {
+        // The batch limit only applies when adding to an existing range.
+        self.storage_id == storage_id
+            && self.offset + i64::from(self.length) == block.offset
+            && block.length <= READ_BATCH_BYTES - self.length
+    }
+
+    fn append(&mut self, block: IndexBlock) {
+        self.length += block.length;
+        self.blocks.push(block);
+    }
+
+    fn build_batch(
+        &self,
+        context: &PartitionReadContext<'_>,
+        mut data: Bytes,
+    ) -> Result<ReadBatch> {
+        ensure!(
+            data.len() == self.length as usize,
+            "truncated localfile range"
+        );
+        let mut batch = ReadBatch::new(context.partition, context.compression_codec);
+        for block in &self.blocks {
+            batch.push(
+                block.block_id,
+                data.split_to(block.length as usize),
+                block.crc,
+                block.uncompress_length as usize,
+            );
+        }
+        Ok(batch)
+    }
+}
+
+pub(super) struct LocalFileReadHandler<'a> {
+    context: PartitionReadContext<'a>,
+    expected_block_ids: HashSet<i64>,
+    ranges: Option<VecDeque<ReadRange>>,
+}
+
+impl<'a> LocalFileReadHandler<'a> {
+    pub fn new(context: PartitionReadContext<'a>, block_ids: HashSet<i64>) -> Self {
+        Self {
+            context,
+            ranges: block_ids.is_empty().then(VecDeque::new),
+            expected_block_ids: block_ids,
+        }
+    }
+
+    async fn read_index(&self) -> Result<GetLocalShuffleIndexResponse> {
         let message = GetLocalShuffleIndexRequest {
             app_id: self.context.shuffle.app_id.clone(),
             shuffle_id: self.context.shuffle.shuffle_id as i32,
@@ -40,7 +88,7 @@ impl<'a> LocalfileReadHandler<'a> {
             partition_num_per_range: 1,
             partition_num: self.context.shuffle.partition_count as i32,
         };
-        let response = retry(&self.context.endpoint, "getLocalShuffleIndex", || {
+        retry(&self.context.endpoint, "getLocalShuffleIndex", || {
             let mut client = self.context.client.clone();
             let message = message.clone();
             async move {
@@ -49,116 +97,105 @@ impl<'a> LocalfileReadHandler<'a> {
                 Ok(response)
             }
         })
-        .await?;
-        Self::to_indexes(response, &self.expected_block_ids)
+        .await
     }
 
-    async fn read_range(&self, storage_id: StorageId, offset: i64, length: i32) -> Result<Bytes> {
+    fn build_read_ranges(
+        mut index: GetLocalShuffleIndexResponse,
+        expected_block_ids: &HashSet<i64>,
+    ) -> Result<VecDeque<ReadRange>> {
+        ensure!(
+            index.index_data.len().is_multiple_of(INDEX_BLOCK_SIZE),
+            "incomplete localfile index entry"
+        );
+        let mut ranges = VecDeque::<ReadRange>::new();
+        let mut storage_ids = index.storage_ids.into_iter();
+        let mut storage_id = None;
+        let mut next_offset = 0;
+        let mut remaining = index.data_file_len;
+        while !index.index_data.is_empty() {
+            let block = IndexCodec::decode(index.index_data.split_to(INDEX_BLOCK_SIZE))?;
+            // Even a filtered-out block at offset zero starts a new file.
+            if block.offset == 0 {
+                storage_id = storage_ids.next();
+                next_offset = 0;
+            }
+            let id = storage_id.context("missing localfile storage ID")?;
+            let length = i64::from(block.length);
+            ensure!(
+                block.offset == next_offset && length > 0 && length <= remaining,
+                "invalid localfile index for block {} in file {id}",
+                block.block_id
+            );
+            next_offset += length;
+            remaining -= length;
+
+            if !expected_block_ids.contains(&block.block_id) {
+                continue;
+            }
+            match ranges.back_mut() {
+                Some(range) if range.can_merge(id, &block) => range.append(block),
+                _ => ranges.push_back(ReadRange::new(id, block)),
+            }
+        }
+        ensure!(storage_ids.next().is_none(), "unused localfile storage ID");
+        ensure!(remaining == 0, "localfile index does not cover data");
+        Ok(ranges)
+    }
+
+    async fn read_range(context: &PartitionReadContext<'_>, range: &ReadRange) -> Result<Bytes> {
+        for block in &range.blocks {
+            context.validate_block(
+                block.block_id,
+                block.task_attempt_id,
+                block.length,
+                block.uncompress_length,
+            )?;
+        }
         let message = GetLocalShuffleDataRequest {
-            app_id: self.context.shuffle.app_id.clone(),
-            shuffle_id: self.context.shuffle.shuffle_id as i32,
-            partition_id: self.context.partition as i32,
+            app_id: context.shuffle.app_id.clone(),
+            shuffle_id: context.shuffle.shuffle_id as i32,
+            partition_id: context.partition as i32,
             partition_num_per_range: 1,
-            partition_num: self.context.shuffle.partition_count as i32,
-            offset,
-            length,
+            partition_num: context.shuffle.partition_count as i32,
+            offset: range.offset,
+            length: range.length,
             timestamp: 0,
-            storage_id,
+            storage_id: range.storage_id,
         };
-        let response = retry(&self.context.endpoint, "getLocalShuffleData", || {
-            let mut client = self.context.client.clone();
+        retry(&context.endpoint, "getLocalShuffleData", || {
+            let mut client = context.client.clone();
             let mut message = message.clone();
             message.timestamp = now_timestamp_as_millis() as i64;
             async move {
                 let response = call(client.get_local_shuffle_data(request(message))).await?;
                 ensure_attempt_success("getLocalShuffleData", response.status, &response.ret_msg)?;
-                Ok(response)
+                Ok(response.data)
             }
         })
-        .await?;
-        ensure!(
-            response.data.len() == length as usize,
-            "truncated localfile range"
-        );
-        Ok(response.data)
+        .await
     }
-
-    // todo: add index data validation
-    fn to_indexes(
-        mut index: GetLocalShuffleIndexResponse,
-        expected_block_ids: &HashSet<i64>,
-    ) -> Result<Vec<FileIndex>> {
-        let mut file_indexes = Vec::new();
-        let mut storage_ids = index.storage_ids.into_iter();
-        let mut storage_id = -1;
-        while index.index_data.len() >= INDEX_BLOCK_SIZE {
-            let block = IndexCodec::decode(index.index_data.split_to(INDEX_BLOCK_SIZE))?;
-            // to next file
-            if block.offset == 0 {
-                storage_id = storage_ids.next().context("missing localfile storage ID")?;
-            }
-            if expected_block_ids.contains(&block.block_id) {
-                file_indexes.push(FileIndex(storage_id, block));
-            }
-        }
-        Ok(file_indexes)
-    }
-}
-
-fn next_range(indexes: &[FileIndex]) -> Option<(StorageId, i64, i32, usize)> {
-    let (FileIndex(storage_id, first), rest) = indexes.split_first()?;
-
-    // Always read the first block in full, even if it exceeds the batch limit.
-    let mut length = first.length;
-    let mut block_count = 1;
-    for FileIndex(id, block) in rest {
-        let expected_offset = first.offset.checked_add(i64::from(length));
-        if id != storage_id || expected_offset != Some(block.offset) {
-            break;
-        }
-
-        length = match length.checked_add(block.length) {
-            Some(total) if total <= READ_BATCH_BYTES => total,
-            _ => break,
-        };
-        block_count += 1;
-    }
-
-    Some((*storage_id, first.offset, length, block_count))
 }
 
 #[tonic::async_trait]
-impl ReadHandler for LocalfileReadHandler<'_> {
+impl ReadHandler for LocalFileReadHandler<'_> {
     async fn read(&mut self) -> Result<Option<ReadBatch>> {
-        if !self.expected_block_ids.is_empty() {
-            self.file_indexes = self.read_index().await?;
-            // The local index is a single snapshot, even if no blocks matched.
-            self.expected_block_ids.clear();
-        }
-        let remaining = &self.file_indexes[self.index_read_pointer..];
-        let Some((storage_id, offset, length, count)) = next_range(remaining) else {
+        let ranges = match &mut self.ranges {
+            Some(ranges) => ranges,
+            None => {
+                // read index
+                let index = self.read_index().await?;
+                let ranges = Self::build_read_ranges(index, &self.expected_block_ids)?;
+                self.ranges.insert(ranges)
+            }
+        };
+
+        let Some(range) = ranges.front() else {
             return Ok(None);
         };
-        let indexes = &remaining[..count];
-        for FileIndex(_, entry) in indexes {
-            self.context.validate_block(
-                entry.block_id,
-                entry.task_attempt_id,
-                entry.length,
-                entry.uncompress_length,
-            )?;
-        }
-        let mut data = self.read_range(storage_id, offset, length).await?;
-        let mut batch = ReadBatch::new(self.context.partition, self.context.compression_codec);
-        for FileIndex(_, entry) in indexes {
-            batch.push(
-                entry.block_id,
-                data.split_to(entry.length as usize),
-                entry.crc,
-                entry.uncompress_length as usize,
-            );
-        }
-        self.index_read_pointer += count;
+        let data = Self::read_range(&self.context, range).await?;
+        let batch = range.build_batch(&self.context, data)?;
+        ranges.pop_front();
         Ok(Some(batch))
     }
 }
@@ -170,19 +207,27 @@ mod tests {
 
     #[test]
     fn localfile_index_to_read_ranges() -> Result<()> {
+        // Each file starts at offset 0. Blocks marked * are filtered out.
+        //
+        // File 10  [ Block 1 ]
+        // File 20  [ Block 2* ][ Block 3 ][ Block 4* ][ Block 5 ]
+        // File 30  [ Block 6 ][       Block 7       ][ Block 8 ]
+        //          |<----------- 14 MiB ----------->|
+        // File 40  [            Block 9             ]
+        //          |<--------- 14 MiB + 1 B ------->|
         let limit = READ_BATCH_BYTES;
         let mut index_data = BytesMut::new();
         let mut data_file_len = 0;
-        // (block_id, offset, length). Each zero offset starts a new file.
+        // (block_id, offset, length)
         for (block_id, offset, length) in [
             (1, 0, 4),
             (2, 0, 4), // Filtered out, but still starts file 20.
-            (3, 4, 2),
-            (4, 6, 2), // Filtering this block leaves a gap.
-            (5, 8, 3),
+            (3, 4, 4), // Adjacent to block 1 by offset only.
+            (4, 8, 4), // Filtering this block leaves a gap.
+            (5, 12, 4),
             (6, 0, 4),
             (7, 4, limit - 4),
-            (8, i64::from(limit), 1),
+            (8, i64::from(limit), 4),
             (9, 0, limit + 1),
         ] {
             let block = IndexBlock {
@@ -203,30 +248,26 @@ mod tests {
             data_file_len,
             ..Default::default()
         };
-        let expected_ids = [1, 3, 5, 6, 7, 8, 9];
-        let indexes = LocalfileReadHandler::to_indexes(response, &HashSet::from(expected_ids))?;
-        let block_ids: Vec<_> = indexes
+        let expected = HashSet::from([1, 3, 5, 6, 7, 8, 9]);
+        let ranges = LocalFileReadHandler::build_read_ranges(response, &expected)?;
+        let actual: Vec<_> = ranges
             .iter()
-            .map(|FileIndex(_, block)| block.block_id)
+            .map(|range| {
+                let ids: Vec<_> = range.blocks.iter().map(|block| block.block_id).collect();
+                (range.storage_id, range.offset, range.length, ids)
+            })
             .collect();
-        assert_eq!(block_ids, expected_ids);
-
-        let mut remaining = indexes.as_slice();
-        for (storage_id, offset, length, count) in [
-            (10, 0, 4, 1),
-            (20, 4, 2, 1),
-            (20, 8, 3, 1),
-            (30, 0, limit, 2),
-            (30, i64::from(limit), 1, 1),
-            (40, 0, limit + 1, 1),
-        ] {
-            assert_eq!(
-                next_range(remaining),
-                Some((storage_id, offset, length, count))
-            );
-            remaining = &remaining[count..];
-        }
-        assert_eq!(next_range(remaining), None);
+        assert_eq!(
+            actual,
+            [
+                (10, 0, 4, vec![1]),
+                (20, 4, 4, vec![3]),
+                (20, 12, 4, vec![5]),
+                (30, 0, limit, vec![6, 7]),
+                (30, i64::from(limit), 4, vec![8]),
+                (40, 0, limit + 1, vec![9]),
+            ]
+        );
         Ok(())
     }
 }
