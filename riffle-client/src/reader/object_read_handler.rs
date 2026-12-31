@@ -267,7 +267,7 @@ mod tests {
             data_length: block.len() as i64,
             index_length: INDEX_BLOCK_SIZE as i64,
         };
-        let operator = Operator::new(Memory::default().root("shuffle"))?.finish();
+        let operator = Operator::new(Memory::default().root("shuffle"))?;
         operator.write(&file.path, object.freeze()).await?;
 
         let endpoint: Endpoint = "127.0.0.1:1".parse()?;

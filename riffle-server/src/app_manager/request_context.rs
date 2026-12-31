@@ -5,6 +5,7 @@ use crate::app_manager::purge_event::PurgeReason;
 use crate::config::UrpcNetEngine;
 use crate::id_layout::IdLayout;
 use crate::partition_stats::{PartitionStats, TaskToRecordStatRef};
+use crate::raw_io::RawIO;
 use crate::store::local::read_options::IoMode;
 use crate::store::mem::buffer::MemBlockBatch;
 use crate::store::Block;
@@ -83,6 +84,11 @@ pub struct ShuffleResult {
 pub enum WritingData {
     Owned(Vec<Block>),
     Shared(Arc<MemBlockBatch>),
+    /// Committed data and index ranges of a sealed local partition file.
+    RawIO {
+        data: Arc<RawIO>,
+        index: Arc<RawIO>,
+    },
 }
 
 impl WritingData {
@@ -95,6 +101,7 @@ impl WritingData {
                 blocks.sort_by_key(|block| block.task_attempt_id);
                 blocks
             }
+            Self::RawIO { .. } => unreachable!("RawIO writes must bypass block conversion"),
         }
     }
 }

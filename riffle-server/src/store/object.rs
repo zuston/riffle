@@ -1,6 +1,7 @@
-//! One memory spill produces one immutable object: [block data][block index].
+//! One spill produces one immutable object: [block data][block index].
 //! Only published objects are visible to readers. No bucket listing is needed.
 
+use std::os::unix::fs::FileExt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,10 +9,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::{stream, StreamExt};
-use log::{error, warn};
+use log::error;
 use opendal::layers::TimeoutLayer;
-use opendal::{services, Buffer, Operator};
+use opendal::{services, Buffer, Operator, Writer};
 use url::Url;
 
 use super::{Persistent, RequireBufferResponse, ResponseData, ResponseDataIndex, Store};
@@ -19,7 +21,7 @@ use crate::app_manager::application_identifier::ApplicationId;
 use crate::app_manager::partition_identifier::PartitionUId;
 use crate::app_manager::request_context::{
     AcquireTicketContext, PurgeDataContext, ReadingIndexViewContext, ReadingViewContext,
-    RegisterAppContext, ReleaseTicketContext, WritingViewContext,
+    RegisterAppContext, ReleaseTicketContext, WritingData, WritingViewContext,
 };
 use crate::app_manager::SHUFFLE_SERVER_ID;
 use crate::config::{MultipartUploadOptions, ObjectStoreConfig, StorageType};
@@ -27,10 +29,17 @@ use crate::ddashmap::DDashMap;
 use crate::error::WorkerError;
 use crate::grpc::protobuf::uniffle::RemoteFile;
 use crate::metric::TOTAL_OBJECT_USED;
+use crate::raw_io::RawIO;
+use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
 use crate::store::spill::hierarchy_event_bus::MAX_CONCURRENCY;
 
 type ShuffleId = i32;
 type PartitionId = i32;
+
+enum UploadBody {
+    Memory(Buffer),
+    Files { data: Arc<RawIO>, index: Arc<RawIO> },
+}
 
 #[derive(Debug)]
 pub struct ObjectUri {
@@ -83,9 +92,9 @@ pub fn create_operator(uri: &ObjectUri, io_timeout: Duration) -> Result<Operator
                     .endpoint(host.trim_end_matches('/'))
                     .disable_config_load()
                     .disable_vm_metadata()
-                    .allow_anonymous();
+                    .skip_signature();
             }
-            Ok(Operator::new(builder)?.layer(timeout).finish())
+            Ok(Operator::new(builder)?.layer(timeout))
         }
         #[cfg(feature = "s3")]
         StorageType::S3 => {
@@ -93,7 +102,7 @@ pub fn create_operator(uri: &ObjectUri, io_timeout: Duration) -> Result<Operator
                 .bucket(&uri.bucket)
                 .root(&uri.root)
                 .endpoint(&std::env::var("AWS_ENDPOINT_URL_S3").unwrap_or_default());
-            Ok(Operator::new(builder)?.layer(timeout).finish())
+            Ok(Operator::new(builder)?.layer(timeout))
         }
         backend => Err(anyhow!("Unsupported or disabled object store: {backend:?}")),
     }
@@ -124,11 +133,14 @@ impl ObjectStore {
             .expect("Invalid object storage root");
         let timeout = Duration::from_secs(conf.io_timeout_sec);
         let operator = create(&uri, timeout).expect("Failed to initialize object storage");
-        let mut multipart_upload = conf.multipart_upload;
+        let multipart_upload = conf.multipart_upload;
         if multipart_upload.enabled {
-            let caps = operator.info().full_capability();
-            let min = caps.write_multi_min_size.unwrap_or(1) as u64;
-            let max = caps.write_multi_max_size.unwrap_or(usize::MAX) as u64;
+            let caps = operator.info().capability();
+            let min = caps.write_multi_min_size().unwrap_or(1);
+            let max = caps
+                .write_multi_max_size()
+                .unwrap_or(u64::MAX)
+                .min(usize::MAX as u64);
             assert!(
                 (min..=max).contains(&multipart_upload.chunk_size.as_u64()),
                 "multipart_upload.chunk_size must be between {min} and {max} bytes"
@@ -137,13 +149,6 @@ impl ObjectStore {
                 multipart_upload.concurrency > 0,
                 "multipart_upload.concurrency must be positive"
             );
-            // OpenDAL 0.53.3 leaves the GCS root unescaped on multipart initiation.
-            if uri.backend == StorageType::GCS
-                && opendal::raw::percent_encode_path(&uri.root) != uri.root
-            {
-                warn!("Disabling multipart uploads because the GCS root requires URL escaping");
-                multipart_upload.enabled = false;
-            }
         }
         Self {
             backend: uri.backend,
@@ -164,28 +169,120 @@ impl ObjectStore {
         Some(catalog.list_files(uid))
     }
 
-    async fn upload(&self, path: &str, body: Buffer) -> opendal::Result<()> {
-        let chunk_size = self.multipart_upload.chunk_size.as_u64() as usize;
-        if !self.multipart_upload.enabled || body.len() <= chunk_size {
-            self.operator.write(path, body).await?;
-            return Ok(());
+    fn read_chunk(raw: &RawIO, position: u64, size: usize) -> Result<Bytes> {
+        let offset = raw
+            .offset
+            .checked_add(position)
+            .context("File offset overflow")?;
+        let len = (raw.length - position).min(size as u64) as usize;
+        // Cloned writing contexts share the file handle. Never advance its cursor.
+        let mut bytes = vec![0; len];
+        raw.file
+            .read_exact_at(&mut bytes, offset)
+            .with_context(|| format!("Failed to read {len} bytes at offset {offset}"))?;
+        Ok(Bytes::from(bytes))
+    }
+
+    fn validate_index(mut entries: Bytes, mut offset: u64, data_len: u64) -> Result<u64> {
+        while !entries.is_empty() {
+            let entry = IndexCodec::decode(entries.split_to(INDEX_BLOCK_SIZE))?;
+            ensure!(
+                entry.offset == offset as i64
+                    && entry.length > 0
+                    && entry.length as u64 <= data_len - offset,
+                "Invalid block {} at offset {offset}",
+                entry.block_id
+            );
+            offset += entry.length as u64;
+        }
+        Ok(offset)
+    }
+
+    async fn write_files(
+        writer: &mut Writer,
+        data: Arc<RawIO>,
+        index: Arc<RawIO>,
+        chunk_size: usize,
+        multipart: bool,
+    ) -> Result<()> {
+        let mut buffered = Vec::new();
+        let mut write_chunk = async |bytes: Bytes| -> Result<()> {
+            if multipart {
+                writer.write(bytes).await?;
+            } else {
+                buffered.push(bytes);
+            }
+            Ok(())
+        };
+        let data_len = data.length;
+        for position in (0..data_len).step_by(chunk_size) {
+            let data = Arc::clone(&data);
+            let bytes =
+                tokio::task::spawn_blocking(move || Self::read_chunk(&data, position, chunk_size))
+                    .await??;
+            write_chunk(bytes).await?;
         }
 
-        let parts = body.len().div_ceil(chunk_size);
-        let mut writer = self
-            .operator
-            .writer_with(path)
-            .chunk(chunk_size)
-            .concurrent(self.multipart_upload.concurrency.min(parts))
-            .await?;
+        // Read whole index entries for validation. OpenDAL handles part boundaries
+        // independently, including parts that contain both data and index bytes.
+        let index_chunk = (chunk_size / INDEX_BLOCK_SIZE).max(1) * INDEX_BLOCK_SIZE;
+        let mut data_offset = 0u64;
+        for position in (0..index.length).step_by(index_chunk) {
+            let index = Arc::clone(&index);
+            let (bytes, next_offset) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let bytes = Self::read_chunk(&index, position, index_chunk)?;
+                let next_offset = Self::validate_index(bytes.clone(), data_offset, data_len)?;
+                Ok((bytes, next_offset))
+            })
+            .await??;
+            data_offset = next_offset;
+            write_chunk(bytes).await?;
+        }
+        ensure!(
+            data_offset == data_len,
+            "Index covers {data_offset} of {data_len} data bytes"
+        );
+        if !multipart {
+            // Multiple writes can trigger multipart even without an explicit part size.
+            writer.write(Buffer::from(buffered)).await?;
+        }
+        Ok(())
+    }
+
+    async fn upload(&self, file: &RemoteFile, body: UploadBody) -> Result<()> {
+        let size = file.data_length as u64 + file.index_length as u64;
+        let chunk_size = self.multipart_upload.chunk_size.as_u64();
+        let multipart = self.multipart_upload.enabled && size > chunk_size;
+        let mut builder = self.operator.writer_with(&file.path);
+        if multipart {
+            let parts = size.div_ceil(chunk_size);
+            builder = builder
+                .chunk(chunk_size as usize)
+                .concurrent(self.multipart_upload.concurrency.min(parts as usize));
+        }
+        let mut writer = builder.await?;
 
         let upload = async {
-            writer.write(body).await?;
-            writer.close().await
+            match body {
+                UploadBody::Memory(buf) => writer.write(buf).await?,
+                UploadBody::Files { data, index } => {
+                    // Large upload parts can be assembled from several smaller file reads.
+                    let default_size = MultipartUploadOptions::default().chunk_size.as_u64();
+                    let read_size = if multipart {
+                        chunk_size.min(default_size)
+                    } else {
+                        default_size
+                    };
+                    Self::write_files(&mut writer, data, index, read_size as usize, multipart)
+                        .await?;
+                }
+            }
+            writer.close().await?;
+            Ok::<_, anyhow::Error>(())
         };
         if let Err(err) = upload.await {
             if let Err(abort_err) = writer.abort().await {
-                error!("Failed to abort upload of {path}: {abort_err:#}");
+                error!("Failed to abort upload of {}: {abort_err:#}", file.path);
             }
             return Err(err);
         }
@@ -217,13 +314,44 @@ impl Store for ObjectStore {
     }
 
     async fn insert(&self, ctx: WritingViewContext) -> Result<(), WorkerError> {
-        let blocks = ctx.data_blocks.as_persistent_blocks();
-        if blocks.is_empty() {
-            return Ok(());
-        }
+        let (data_length, index_length, body) = match ctx.data_blocks {
+            WritingData::RawIO { data, index } => {
+                if data.length == 0 && index.length == 0 {
+                    return Ok(());
+                }
+                if data.length == 0
+                    || index.length == 0
+                    || !index.length.is_multiple_of(INDEX_BLOCK_SIZE as u64)
+                {
+                    return Err(anyhow!(
+                        "Invalid spill lengths: data={}, index={}",
+                        data.length,
+                        index.length
+                    )
+                    .into());
+                }
+                let data_len = i64::try_from(data.length).context("Data file too large")?;
+                let index_len = i64::try_from(index.length).context("Index file too large")?;
+                (data_len, index_len, UploadBody::Files { data, index })
+            }
+            blocks => {
+                let blocks = blocks.as_persistent_blocks();
+                if blocks.is_empty() {
+                    return Ok(());
+                }
+                let format = self.as_format(blocks, 0)?;
+                let index_len = format.index.len() as i64;
+                let mut chunks = format.data.always_bytes();
+                chunks.push(format.index.freeze());
+                (
+                    format.len as i64,
+                    index_len,
+                    UploadBody::Memory(Buffer::from(chunks)),
+                )
+            }
+        };
 
         let uid = &ctx.uid;
-        let format = self.as_format(blocks, 0)?;
         let object_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let partition = uid.partition_id;
         let file = RemoteFile {
@@ -231,14 +359,10 @@ impl Store for ObjectStore {
                 "{}/{}/{partition}-{partition}/{}_{object_id}.rfl",
                 uid.app_id, uid.shuffle_id, self.worker_id
             ),
-            data_length: format.len as i64,
-            index_length: format.index.len() as i64,
+            data_length,
+            index_length,
         };
-        // OpenDAL accepts a chain of Bytes, so the spill needs no contiguous
-        // copy of the partition and no intermediate file.
-        let mut chunks = format.data.always_bytes();
-        chunks.push(format.index.freeze());
-        self.upload(&file.path, Buffer::from(chunks))
+        self.upload(&file, body)
             .await
             .with_context(|| format!("Failed to upload {}", file.path))?;
 
@@ -416,7 +540,7 @@ mod tests {
         };
         // Keep the URI parsing and OpenDAL root normalization independent of cloud credentials.
         let store = ObjectStore::build(conf, |uri, _| {
-            Ok(Operator::new(services::Memory::default().root(&uri.root))?.finish())
+            Ok(Operator::new(services::Memory::default().root(&uri.root))?)
         });
         store.register_app(RegisterAppContext {
             app_id: app_id.to_string(),
@@ -534,7 +658,7 @@ mod tests {
         let uid = PartitionUId::new(&app_id, 1, 2);
         let chunk_size = bytesize::ByteSize::mib(5);
         let store = ObjectStore {
-            operator: Operator::new(s3)?.finish(),
+            operator: Operator::new(s3)?,
             multipart_upload: MultipartUploadOptions {
                 enabled: true,
                 chunk_size,
@@ -600,6 +724,156 @@ mod tests {
             actual == data,
             "multipart data differs from the original block"
         );
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[cfg(feature = "s3-test")]
+    #[tokio::test]
+    async fn s3_raw_io_concurrent_multipart_write_read_test() -> Result<()> {
+        use crate::store::index_codec::IndexBlock;
+        use bytes::BytesMut;
+        use opendal::raw::ServiceOperation;
+        use opendal::{HttpBody, HttpTransport, HttpTransporter};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Barrier;
+        use tonic::codegen::http::{Request, Response};
+
+        struct PartMonitor {
+            inner: HttpTransporter,
+            first_pair: Barrier,
+            started: AtomicUsize,
+            active: AtomicUsize,
+            peak: Arc<AtomicUsize>,
+        }
+
+        impl HttpTransport for PartMonitor {
+            async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+                if req.extensions().get::<ServiceOperation>()
+                    != Some(&ServiceOperation("UploadPart"))
+                {
+                    return self.inner.fetch(req).await;
+                }
+                let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+                self.peak.fetch_max(active, Ordering::Relaxed);
+                // Require overlapping requests even when fakes3 can finish a part immediately.
+                if self.started.fetch_add(1, Ordering::Relaxed) < 2 {
+                    self.first_pair.wait().await;
+                }
+                let result = self.inner.fetch(req).await;
+                self.active.fetch_sub(1, Ordering::Relaxed);
+                result
+            }
+        }
+
+        let config = fakes3::Config::default();
+        let server = fakes3::Server::start(config.clone()).await?;
+        let uri = ROOT.parse::<ObjectUri>()?;
+        server.create_bucket(&uri.bucket)?;
+        let s3 = services::S3::default()
+            .bucket(&uri.bucket)
+            .endpoint(&server.endpoint())
+            .region("us-east-1")
+            .access_key_id(&config.access_key)
+            .secret_access_key(&config.secret_key)
+            .disable_config_load()
+            .disable_ec2_metadata();
+        let operator = Operator::new(s3)?;
+        let peak = Arc::new(AtomicUsize::new(0));
+        let transport = HttpTransporter::new(PartMonitor {
+            inner: operator.context().http_transport().clone(),
+            first_pair: Barrier::new(2),
+            started: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            peak: peak.clone(),
+        });
+        let context = operator.context().with_http_transport(transport);
+        let app_id = ApplicationId::mock();
+        let uid = PartitionUId::new(&app_id, 1, 2);
+        let chunk_size = bytesize::ByteSize::mib(5);
+        let store = ObjectStore {
+            operator: operator.with_context(context),
+            multipart_upload: MultipartUploadOptions {
+                enabled: true,
+                chunk_size,
+                concurrency: 2,
+            },
+            ..memory_store(&app_id, ROOT)?
+        };
+
+        // Both committed ranges exclude a prefix and padding. The index straddles parts 4 and 5.
+        let chunk = chunk_size.as_u64() as usize;
+        let half = INDEX_BLOCK_SIZE / 2;
+        let len = 4 * chunk - half;
+        let data_file = tempfile::tempfile()?;
+        let data_offset = 17;
+        let mut crc = crc32fast::Hasher::new();
+        for (i, start) in (0..len).step_by(chunk).enumerate() {
+            let bytes = vec![i as u8 + 1; chunk.min(len - start)];
+            data_file.write_all_at(&bytes, data_offset + start as u64)?;
+            crc.update(&bytes);
+        }
+        data_file.set_len(data_offset + len as u64 + 4096)?;
+        let expected_crc = crc.finalize();
+        let mut index = BytesMut::with_capacity(INDEX_BLOCK_SIZE);
+        IndexCodec::encode(
+            &IndexBlock {
+                offset: 0,
+                length: len as i32,
+                uncompress_length: len as i32,
+                crc: expected_crc as i64,
+                block_id: 1,
+                task_attempt_id: 11,
+            },
+            &mut index,
+        )?;
+        let index_file = tempfile::tempfile()?;
+        let index_offset = 7;
+        index_file.write_all_at(&index, index_offset)?;
+        index_file.set_len(index_offset + index.len() as u64 + 4096)?;
+
+        let ctx = WritingViewContext {
+            uid: uid.clone(),
+            data_blocks: WritingData::RawIO {
+                data: Arc::new(RawIO::new(data_file, data_offset, len as u64)),
+                index: Arc::new(RawIO::new(index_file, index_offset, index.len() as u64)),
+            },
+            data_size: len as u64,
+            app_stats: AppStats::default(),
+        };
+        tokio::time::timeout(Duration::from_secs(30), store.insert(ctx))
+            .await
+            .context("Timed out waiting for concurrent RawIO multipart upload")??;
+        assert_eq!(peak.load(Ordering::Relaxed), 2);
+        let (parts, _) = server.requests(&fakes3::RequestFilter {
+            operation: Some("UploadPart".into()),
+            ..Default::default()
+        });
+        let mut sizes: Vec<_> = parts.iter().map(|part| part.bytes_in as usize).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [half, chunk, chunk, chunk, chunk]);
+
+        let files = store.list_remote_files(&uid).unwrap();
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.data_length, len as i64);
+        assert_eq!(file.index_length, INDEX_BLOCK_SIZE as i64);
+        let data = store
+            .operator
+            .read_with(&file.path)
+            .range(..len as u64)
+            .await?;
+        let mut actual_crc = crc32fast::Hasher::new();
+        for bytes in data {
+            actual_crc.update(&bytes);
+        }
+        assert_eq!(actual_crc.finalize(), expected_crc);
+        let actual_index = store
+            .operator
+            .read_with(&file.path)
+            .range(len as u64..)
+            .await?;
+        assert_eq!(actual_index.to_bytes(), index.freeze());
         server.shutdown().await;
         Ok(())
     }
