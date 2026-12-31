@@ -165,6 +165,11 @@ impl PartitionFile {
         state.is_active()
     }
 
+    pub fn is_read_only(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.is_readonly()
+    }
+
     pub fn is_readable(&self) -> bool {
         let state = self.inner.state.lock();
         state.is_readable() && self.file_stats().get_data_len() > 0
@@ -205,6 +210,10 @@ impl FileState {
 
     pub fn is_uploaded(&self) -> bool {
         matches!(*self, Self::Uploaded)
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        matches!(*self, Self::ReadOnly)
     }
 }
 
