@@ -55,9 +55,11 @@ pub type FileSpillManagerRef = Arc<FileSpillManager>;
 /// Keep the same byte reservation from enqueue through retries and local cleanup.
 struct FileSpillTask {
     file: PartitionFile,
+    bytes: u64,
+
     trigger: SpillTrigger,
     enqueued_at: Instant,
-    bytes: u64,
+
     in_flight_bytes: IntGauge,
     in_flight_files: IntGauge,
 }
@@ -82,7 +84,7 @@ impl FileSpillTask {
         }
     }
 
-    fn record_upload(&self, result: &Result<Duration>) {
+    fn record_metrics(&self, result: &Result<Duration>) {
         let trigger = self.trigger.as_str();
         let outcome = if result.is_ok() { "success" } else { "failed" };
         let labels = [trigger, outcome];
@@ -125,8 +127,6 @@ impl FileSpillManager {
         ensure!(options.max_attempts > 0, "max_attempts must be positive");
 
         let (sender, receiver) = async_channel::unbounded::<FileSpillTask>();
-        // Each worker runs one upload at a time. Only the spiller owns the sender,
-        // so dropping the last handle lets workers drain the queue and exit.
         for id in 0..options.max_concurrency {
             let receiver = receiver.clone();
             let handler = Arc::clone(&handler);
@@ -138,13 +138,18 @@ impl FileSpillManager {
                         if !file.mark_upload() {
                             continue;
                         }
+
+                        // record the queue waiting time
                         let queue_wait = spill.enqueued_at.elapsed();
                         LOCALFILE_SPILL_QUEUE_WAIT_SECONDS
                             .with_label_values(&[spill.trigger.as_str()])
                             .observe(queue_wait.as_secs_f64());
+
                         let result =
                             Self::upload_with_retry(file, &options, handler.as_ref()).await;
-                        spill.record_upload(&result);
+                        // record the uploading metrics
+                        spill.record_metrics(&result);
+
                         if let Err(err) = handler.on_complete(file, result.map(|_| ())).await {
                             error!("Failed to complete spill of {:?}: {err:#}", file.to_paths());
                         }
