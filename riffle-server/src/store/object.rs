@@ -425,13 +425,14 @@ mod tests {
         Ok(store)
     }
 
-    fn block(block_id: i64, data: &'static [u8]) -> Block {
+    fn block(block_id: i64, data: impl Into<Bytes>) -> Block {
+        let data = data.into();
         Block {
             block_id,
             length: data.len() as i32,
             uncompress_length: data.len() as i32,
-            crc: crc32fast::hash(data) as i64,
-            data: Bytes::from_static(data),
+            crc: crc32fast::hash(&data) as i64,
+            data,
             task_attempt_id: block_id + 10,
         }
     }
@@ -451,7 +452,7 @@ mod tests {
         let stats = AppStats::default();
         assert!(store.list_remote_files(&uid).unwrap().is_empty());
 
-        let blocks = vec![block(1, b"abc"), block(2, b"defgh")];
+        let blocks = vec![block(1, "abc"), block(2, "defgh")];
         store
             .insert(WritingViewContext::new(
                 uid.clone(),
@@ -476,14 +477,27 @@ mod tests {
         assert_eq!(local.data_file_len, 0);
         assert_eq!(local.index_data.len(), 0);
 
-        // Readers fetch the trailing index first, then the ranges it describes.
-        let mut index = store
-            .operator
-            .read_with(key)
+        assert_blocks(&store.operator, file, &blocks).await?;
+
+        let reason = PurgeReason::APP_LEVEL_EXPLICIT_UNREGISTER(app_id);
+        store
+            .purge(&PurgeDataContext::new(&reason, stats.clone()))
+            .await?;
+        assert!(store.list_remote_files(&uid).is_none());
+        assert!(!store.operator.exists(key).await?);
+        assert_eq!(stats.snapshot().object_bytes, 0);
+        Ok(())
+    }
+
+    // Readers fetch the trailing index first, then the ranges it describes.
+    async fn assert_blocks(operator: &Operator, file: &RemoteFile, blocks: &[Block]) -> Result<()> {
+        let mut index = operator
+            .read_with(&file.path)
             .range(file.data_length as u64..)
             .await?
             .to_bytes();
         assert_eq!(index.len() as i64, file.index_length);
+        assert_eq!(index.len(), blocks.len() * INDEX_BLOCK_SIZE);
         let mut offset = 0;
         for block in blocks {
             let entry = IndexCodec::decode(index.split_to(INDEX_BLOCK_SIZE))?;
@@ -495,22 +509,139 @@ mod tests {
             assert_eq!(entry.crc, block.crc);
 
             let start = entry.offset as u64;
-            let data = store
-                .operator
-                .read_with(key)
+            let data = operator
+                .read_with(&file.path)
                 .range(start..start + entry.length as u64)
                 .await?;
-            assert_eq!(data.to_bytes(), block.data);
+            assert!(
+                data.to_bytes() == block.data,
+                "block {} differs",
+                block.block_id
+            );
             offset += block.length as i64;
         }
-
-        let reason = PurgeReason::APP_LEVEL_EXPLICIT_UNREGISTER(app_id);
-        store
-            .purge(&PurgeDataContext::new(&reason, stats.clone()))
-            .await?;
-        assert!(store.list_remote_files(&uid).is_none());
-        assert!(!store.operator.exists(key).await?);
-        assert_eq!(stats.snapshot().object_bytes, 0);
+        assert_eq!(offset, file.data_length);
         Ok(())
+    }
+
+    #[cfg(feature = "s3")]
+    mod s3 {
+        use super::*;
+        use opendal::raw::{BytesRange, HttpBody, HttpClient, HttpFetch};
+        use parking_lot::Mutex;
+        use std::collections::BTreeMap;
+        use std::sync::OnceLock;
+        use tonic::codegen::http::{Method, Request, Response};
+
+        // One multipart upload. Keep the real OpenDAL S3 writer and reader in the loop.
+        #[derive(Default)]
+        struct FakeS3 {
+            parts: Mutex<BTreeMap<usize, Bytes>>,
+            object: OnceLock<(String, Buffer)>,
+        }
+
+        impl HttpFetch for FakeS3 {
+            async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+                let (req, body) = req.into_parts();
+                let query =
+                    url::form_urlencoded::parse(req.uri.query().unwrap_or_default().as_bytes())
+                        .collect::<BTreeMap<_, _>>();
+                let mut response = Response::builder();
+                let data = match req.method {
+                    Method::POST if query.contains_key("uploads") => {
+                        "<InitiateMultipartUploadResult><UploadId>test</UploadId></InitiateMultipartUploadResult>".into()
+                    }
+                    Method::PUT if query.contains_key("partNumber") => {
+                        assert_eq!(query["uploadId"], "test");
+                        let part = query["partNumber"].parse::<usize>().unwrap();
+                        self.parts.lock().insert(part, body.to_bytes());
+                        response = response.header("etag", format!("part-{part}"));
+                        Buffer::new()
+                    }
+                    Method::POST if query.contains_key("uploadId") => {
+                        assert_eq!(query["uploadId"], "test");
+                        // Concurrent PUTs may arrive out of order.
+                        let object = self.parts.lock().values().cloned().collect();
+                        self.object.set((req.uri.path().to_owned(), object)).unwrap();
+                        "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>".into()
+                    }
+                    Method::GET => {
+                        let (path, object) = self.object.get().expect("GET before completion");
+                        assert_eq!(req.uri.path(), path);
+                        let range: BytesRange = req.headers["range"].to_str().unwrap().parse()?;
+                        let start = range.offset() as usize;
+                        let end = range.size().map_or(object.len(), |len| start + len as usize);
+                        response = response.status(206);
+                        object.slice(start..end)
+                    }
+                    _ => panic!("unexpected S3 request: {} {}", req.method, req.uri),
+                };
+                Ok(response
+                    .body(HttpBody::new(stream::iter([Ok(data)]), None))
+                    .unwrap())
+            }
+        }
+
+        #[tokio::test]
+        async fn multipart_write_read() -> Result<()> {
+            SHUFFLE_SERVER_ID.get_or_init(|| "10.0.0.1-19999".to_owned());
+            let conf: ObjectStoreConfig = toml::from_str(
+                r#"
+                root = "s3://test-bucket/shuffle"
+                [multipart_upload]
+                enabled = true
+                chunk_size = "5MiB"
+                concurrency = 2
+            "#,
+            )?;
+            let store = ObjectStore::build(conf, |uri, _| {
+                let builder = services::S3::default()
+                    .bucket(&uri.bucket)
+                    .root(&uri.root)
+                    .region("us-east-1")
+                    .disable_config_load()
+                    .disable_ec2_metadata()
+                    .allow_anonymous();
+                Ok(Operator::new(builder)?.finish())
+            });
+            let s3 = Arc::new(FakeS3::default());
+            store
+                .operator
+                .update_http_client(|_| HttpClient::with(s3.clone()));
+            let app_id = ApplicationId::mock();
+            store.register_app(RegisterAppContext {
+                app_id: app_id.to_string(),
+                app_config_options: Default::default(),
+            })?;
+            let uid = PartitionUId::new(&app_id, 1, 2);
+
+            // The first part splits block 1. The second splits its index entry in half.
+            let chunk = 5 * 1024 * 1024;
+            let half = INDEX_BLOCK_SIZE / 2;
+            let blocks = vec![
+                block(1, vec![0x11; chunk + 1]),
+                block(2, vec![0x22; chunk - 1 - half]),
+            ];
+            store
+                .insert(WritingViewContext::new(
+                    uid.clone(),
+                    blocks.clone(),
+                    AppStats::default(),
+                ))
+                .await?;
+            let parts: Vec<_> = s3
+                .parts
+                .lock()
+                .iter()
+                .map(|(&id, data)| (id, data.len()))
+                .collect();
+            assert_eq!(
+                parts,
+                [(1, chunk), (2, chunk), (3, half + INDEX_BLOCK_SIZE)]
+            );
+            let files = store.list_remote_files(&uid).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_blocks(&store.operator, &files[0], &blocks).await
+        }
     }
 }
