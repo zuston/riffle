@@ -90,6 +90,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run S3 integration test with embedded s3s-fs
         run: cargo test -p riffle-client --features s3-test --test s3_test --locked
+      - name: Run server multipart upload and readback test with fakes3
+        run: >-
+          cargo test -p riffle-server --features s3-test --locked
+          --lib store::object::tests::s3_multipart_write_read_test -- --exact
 
   io-uring-tests:
     runs-on: ubuntu-22.04

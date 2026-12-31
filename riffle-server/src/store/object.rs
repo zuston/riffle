@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use futures::{stream, StreamExt};
-use log::error;
+use log::{error, warn};
 use opendal::layers::TimeoutLayer;
 use opendal::{services, Buffer, Operator};
 use url::Url;
@@ -22,7 +22,7 @@ use crate::app_manager::request_context::{
     RegisterAppContext, ReleaseTicketContext, WritingViewContext,
 };
 use crate::app_manager::SHUFFLE_SERVER_ID;
-use crate::config::{ObjectStoreConfig, StorageType};
+use crate::config::{MultipartUploadOptions, ObjectStoreConfig, StorageType};
 use crate::ddashmap::DDashMap;
 use crate::error::WorkerError;
 use crate::grpc::protobuf::uniffle::RemoteFile;
@@ -105,6 +105,7 @@ pub struct ObjectStore {
     worker_id: String,
     next_id: AtomicU64,
     max_concurrency: usize,
+    multipart_upload: MultipartUploadOptions,
     catalogs: DDashMap<ApplicationId, RemoteFileCatalog>,
 }
 
@@ -123,6 +124,27 @@ impl ObjectStore {
             .expect("Invalid object storage root");
         let timeout = Duration::from_secs(conf.io_timeout_sec);
         let operator = create(&uri, timeout).expect("Failed to initialize object storage");
+        let mut multipart_upload = conf.multipart_upload;
+        if multipart_upload.enabled {
+            let caps = operator.info().full_capability();
+            let min = caps.write_multi_min_size.unwrap_or(1) as u64;
+            let max = caps.write_multi_max_size.unwrap_or(usize::MAX) as u64;
+            assert!(
+                (min..=max).contains(&multipart_upload.chunk_size.as_u64()),
+                "multipart_upload.chunk_size must be between {min} and {max} bytes"
+            );
+            assert!(
+                multipart_upload.concurrency > 0,
+                "multipart_upload.concurrency must be positive"
+            );
+            // OpenDAL 0.53.3 leaves the GCS root unescaped on multipart initiation.
+            if uri.backend == StorageType::GCS
+                && opendal::raw::percent_encode_path(&uri.root) != uri.root
+            {
+                warn!("Disabling multipart uploads because the GCS root requires URL escaping");
+                multipart_upload.enabled = false;
+            }
+        }
         Self {
             backend: uri.backend,
             operator,
@@ -132,6 +154,7 @@ impl ObjectStore {
                 .clone(),
             next_id: AtomicU64::new(0),
             max_concurrency: conf.max_concurrency.clamp(1, MAX_CONCURRENCY),
+            multipart_upload,
             catalogs: Default::default(),
         }
     }
@@ -139,6 +162,34 @@ impl ObjectStore {
     pub(super) fn list_remote_files(&self, uid: &PartitionUId) -> Option<Vec<RemoteFile>> {
         let catalog = self.catalogs.get(&uid.app_id)?;
         Some(catalog.list_files(uid))
+    }
+
+    async fn upload(&self, path: &str, body: Buffer) -> opendal::Result<()> {
+        let chunk_size = self.multipart_upload.chunk_size.as_u64() as usize;
+        if !self.multipart_upload.enabled || body.len() <= chunk_size {
+            self.operator.write(path, body).await?;
+            return Ok(());
+        }
+
+        let parts = body.len().div_ceil(chunk_size);
+        let mut writer = self
+            .operator
+            .writer_with(path)
+            .chunk(chunk_size)
+            .concurrent(self.multipart_upload.concurrency.min(parts))
+            .await?;
+
+        let upload = async {
+            writer.write(body).await?;
+            writer.close().await
+        };
+        if let Err(err) = upload.await {
+            if let Err(abort_err) = writer.abort().await {
+                error!("Failed to abort upload of {path}: {abort_err:#}");
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -187,8 +238,7 @@ impl Store for ObjectStore {
         // copy of the partition and no intermediate file.
         let mut chunks = format.data.always_bytes();
         chunks.push(format.index.freeze());
-        self.operator
-            .write(&file.path, Buffer::from(chunks))
+        self.upload(&file.path, Buffer::from(chunks))
             .await
             .with_context(|| format!("Failed to upload {}", file.path))?;
 
@@ -362,6 +412,7 @@ mod tests {
             root: root.to_owned(),
             max_concurrency: 2,
             io_timeout_sec: 120,
+            multipart_upload: Default::default(),
         };
         // Keep the URI parsing and OpenDAL root normalization independent of cloud credentials.
         let store = ObjectStore::build(conf, |uri, _| {
@@ -460,6 +511,96 @@ mod tests {
         assert!(store.list_remote_files(&uid).is_none());
         assert!(!store.operator.exists(key).await?);
         assert_eq!(stats.snapshot().object_bytes, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "s3-test")]
+    #[tokio::test]
+    async fn s3_multipart_write_read_test() -> Result<()> {
+        let config = fakes3::Config::default();
+        let server = fakes3::Server::start(config.clone()).await?;
+        let uri = ROOT.parse::<ObjectUri>()?;
+        server.create_bucket(&uri.bucket)?;
+        let s3 = services::S3::default()
+            .bucket(&uri.bucket)
+            .endpoint(&server.endpoint())
+            .region("us-east-1")
+            .access_key_id(&config.access_key)
+            .secret_access_key(&config.secret_key)
+            .disable_config_load()
+            .disable_ec2_metadata();
+
+        let app_id = ApplicationId::mock();
+        let uid = PartitionUId::new(&app_id, 1, 2);
+        let chunk_size = bytesize::ByteSize::mib(5);
+        let store = ObjectStore {
+            operator: Operator::new(s3)?.finish(),
+            multipart_upload: MultipartUploadOptions {
+                enabled: true,
+                chunk_size,
+                concurrency: 2,
+            },
+            ..memory_store(&app_id, ROOT)?
+        };
+
+        // Split the block across parts 1 and 2, and the index entry across parts 2 and 3.
+        let chunk = chunk_size.as_u64() as usize;
+        let half = INDEX_BLOCK_SIZE / 2;
+        let len = 2 * chunk - half;
+        let data: Bytes = (0..len).map(|i| (i % 251) as u8).collect();
+        let block = Block {
+            block_id: 1,
+            length: len as i32,
+            uncompress_length: len as i32,
+            crc: crc32fast::hash(&data) as i64,
+            task_attempt_id: 11,
+            data: data.clone(),
+        };
+        store
+            .insert(WritingViewContext::new(
+                uid.clone(),
+                vec![block],
+                AppStats::default(),
+            ))
+            .await?;
+
+        let (parts, _) = server.requests(&fakes3::RequestFilter {
+            operation: Some("UploadPart".into()),
+            ..Default::default()
+        });
+        let mut sizes: Vec<_> = parts.iter().map(|part| part.bytes_in as usize).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [half, chunk, chunk]);
+
+        let files = store.list_remote_files(&uid).unwrap();
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.data_length, len as i64);
+        assert_eq!(file.index_length, INDEX_BLOCK_SIZE as i64);
+        let index = store
+            .operator
+            .read_with(&file.path)
+            .range(file.data_length as u64..)
+            .await?;
+        assert_eq!(index.len(), INDEX_BLOCK_SIZE);
+        let entry = IndexCodec::decode(index.to_bytes())?;
+        assert_eq!(entry.block_id, 1);
+        assert_eq!(entry.offset, 0);
+        assert_eq!(entry.length, len as i32);
+        assert_eq!(entry.uncompress_length, len as i32);
+        assert_eq!(entry.task_attempt_id, 11);
+        let actual = store
+            .operator
+            .read_with(&file.path)
+            .range(0..entry.length as u64)
+            .await?
+            .to_bytes();
+        assert_eq!(crc32fast::hash(&actual) as i64, entry.crc);
+        assert!(
+            actual == data,
+            "multipart data differs from the original block"
+        );
+        server.shutdown().await;
         Ok(())
     }
 }

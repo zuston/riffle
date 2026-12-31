@@ -96,6 +96,29 @@ pub struct ObjectStoreConfig {
     pub max_concurrency: usize,
     #[serde(default = "default_object_io_timeout_sec")]
     pub io_timeout_sec: u64,
+    #[serde(default)]
+    pub multipart_upload: MultipartUploadOptions,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MultipartUploadOptions {
+    /// Keep single-request uploads unless explicitly enabled.
+    pub enabled: bool,
+    /// Objects up to this size (data plus index) use a single request.
+    pub chunk_size: ByteSize,
+    /// Maximum number of parts uploaded concurrently per object.
+    pub concurrency: usize,
+}
+
+impl Default for MultipartUploadOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            chunk_size: ByteSize::mib(8),
+            concurrency: 2,
+        }
+    }
 }
 
 pub type GcsStoreConfig = ObjectStoreConfig;
@@ -866,7 +889,7 @@ pub enum StorageType {
     HDFS = 4,
     MEMORY_HDFS = 5,
     MEMORY_LOCALFILE_HDFS = 7,
-    #[strum(serialize = "GCS", serialize = "gs")]
+    #[strum(serialize = "GCS", serialize = "gcs", serialize = "gs")]
     GCS = 8,
     MEMORY_GCS = 9,
     MEMORY_LOCALFILE_GCS = 11,
