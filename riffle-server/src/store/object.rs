@@ -32,6 +32,9 @@ use crate::store::spill::hierarchy_event_bus::MAX_CONCURRENCY;
 type ShuffleId = i32;
 type PartitionId = i32;
 
+const MULTIPART_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+const MULTIPART_CONCURRENCY: usize = 2;
+
 #[derive(Debug)]
 pub struct ObjectUri {
     pub backend: StorageType,
@@ -105,6 +108,7 @@ pub struct ObjectStore {
     worker_id: String,
     next_id: AtomicU64,
     max_concurrency: usize,
+    multipart_chunk_size: Option<usize>,
     catalogs: DDashMap<ApplicationId, RemoteFileCatalog>,
 }
 
@@ -123,6 +127,12 @@ impl ObjectStore {
             .expect("Invalid object storage root");
         let timeout = Duration::from_secs(conf.io_timeout_sec);
         let operator = create(&uri, timeout).expect("Failed to initialize object storage");
+        // OpenDAL 0.53.3 leaves the GCS root unescaped when initiating multipart
+        // uploads. Keep single-request writes for prefixes that need escaping.
+        let multipart_chunk_size = match uri.backend {
+            StorageType::GCS if opendal::raw::percent_encode_path(&uri.root) != uri.root => None,
+            _ => Some(MULTIPART_CHUNK_SIZE),
+        };
         Self {
             backend: uri.backend,
             operator,
@@ -132,6 +142,7 @@ impl ObjectStore {
                 .clone(),
             next_id: AtomicU64::new(0),
             max_concurrency: conf.max_concurrency.clamp(1, MAX_CONCURRENCY),
+            multipart_chunk_size,
             catalogs: Default::default(),
         }
     }
@@ -139,6 +150,32 @@ impl ObjectStore {
     pub(super) fn list_remote_files(&self, uid: &PartitionUId) -> Option<Vec<RemoteFile>> {
         let catalog = self.catalogs.get(&uid.app_id)?;
         Some(catalog.list_files(uid))
+    }
+
+    async fn upload(&self, path: &str, body: Buffer) -> opendal::Result<()> {
+        let Some(chunk_size) = self.multipart_chunk_size.filter(|&size| body.len() > size) else {
+            self.operator.write(path, body).await?;
+            return Ok(());
+        };
+
+        let mut writer = self
+            .operator
+            .writer_with(path)
+            .chunk(chunk_size)
+            .concurrent(MULTIPART_CONCURRENCY)
+            .await?;
+
+        let upload = async {
+            writer.write(body).await?;
+            writer.close().await
+        };
+        if let Err(err) = upload.await {
+            if let Err(abort_err) = writer.abort().await {
+                error!("Failed to abort upload of {path}: {abort_err:#}");
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -187,8 +224,7 @@ impl Store for ObjectStore {
         // copy of the partition and no intermediate file.
         let mut chunks = format.data.always_bytes();
         chunks.push(format.index.freeze());
-        self.operator
-            .write(&file.path, Buffer::from(chunks))
+        self.upload(&file.path, Buffer::from(chunks))
             .await
             .with_context(|| format!("Failed to upload {}", file.path))?;
 
