@@ -1,0 +1,174 @@
+name: Publish Riffle image
+
+on:
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions: {}
+
+env:
+  REVISION: ${{ github.event.pull_request.head.sha }}
+  VERIFY_INDEX: >-
+    .annotations["org.opencontainers.image.revision"] == $sha and
+    ([.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"])
+
+concurrency:
+  group: publish-riffle-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      ((github.event.action == 'labeled' && github.event.label.name == 'publish-image') ||
+       (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'publish-image')))
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: read
+    outputs:
+      image: ${{ steps.plan.outputs.image }}
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip published revisions and refuse tag collisions
+        id: plan
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/riffle"
+          tag="pr-$PR_NUMBER-${REVISION:0:12}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if docker buildx imagetools inspect --raw "$image:$tag" > index.json 2> inspect.err; then
+            jq -e --arg sha "$REVISION" "$VERIFY_INDEX" index.json >/dev/null ||
+              { echo "::error::Refusing to overwrite $image:$tag"; exit 1; }
+            echo "Already published: $image:$tag" >> "$GITHUB_STEP_SUMMARY"
+          # GHCR can deny pull access before the first push. Recheck before tagging.
+          elif grep -Eiq 'not found|manifest unknown|name unknown|404|403 Forbidden' inspect.err; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            cat inspect.err >&2
+            exit 1
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+
+      # Keep Git metadata available to build.rs and match the runtime's Debian release.
+      - name: Compile release binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/binaries"
+          docker run --rm --workdir /src \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/binaries,dst=/out" \
+            --env CARGO_TARGET_DIR=/target rust:1.89-bookworm bash -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+              git config --global --add safe.directory /src
+              # Build separately to avoid enabling server features in the coordinator.
+              cargo build --locked --release -p riffle-server --bin riffle-server \
+                --no-default-features --features logforth,jemalloc,io-uring,gcs,s3
+              cargo build --locked --release -p riffle-coordinator --bin riffle-coordinator \
+                --no-default-features --features logforth
+              install /target/release/riffle-server /target/release/riffle-coordinator /out/
+            '
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest only
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: dev/docker/Dockerfile
+          build-contexts: binaries=${{ runner.temp }}/binaries
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ needs.plan.outputs.image }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ env.REVISION }}
+          cache-from: type=gha,scope=riffle-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=riffle-${{ matrix.arch }}
+
+      - name: Record the platform digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "$DIGEST" > "$RUNNER_TEMP/${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish and verify the multi-platform index
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          ref="$IMAGE:$TAG"
+          if ! docker buildx imagetools inspect --raw "$ref" > index.json 2> inspect.err; then
+            grep -Eiq 'not found|manifest unknown|name unknown|404' inspect.err ||
+              { cat inspect.err >&2; exit 1; }
+            refs=()
+            for arch in amd64 arm64; do
+              digest=$(cat "digests/$arch")
+              [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+              refs+=("$IMAGE@$digest")
+            done
+            docker buildx imagetools create --tag "$ref" \
+              --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --annotation "index:org.opencontainers.image.revision=$REVISION" "${refs[@]}"
+            docker buildx imagetools inspect --raw "$ref" > index.json
+          fi
+          jq -e --arg sha "$REVISION" "$VERIFY_INDEX" index.json >/dev/null ||
+            { echo "::error::Unexpected revision or platforms at $ref"; exit 1; }
+          echo "Verified: $ref (linux/amd64, linux/arm64)" >> "$GITHUB_STEP_SUMMARY"
