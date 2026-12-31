@@ -1,6 +1,6 @@
 use crate::app_manager::partition_identifier::PartitionUId;
 use crate::app_manager::request_context::StorageId;
-use crate::store::local::delegator::LocalDiskDelegator;
+use crate::store::local::local_disk::LocalDisk;
 use anyhow::{anyhow, ensure, Context, Result};
 use libc::stat;
 use parking_lot::{Mutex, RwLock};
@@ -44,7 +44,7 @@ impl From<(u64, u64)> for FileStats {
 }
 
 struct FileInner {
-    io: LocalDiskDelegator,
+    io: LocalDisk,
 
     storage_id: StorageId,
     uid: PartitionUId,
@@ -56,7 +56,7 @@ struct FileInner {
 
 impl PartitionFile {
     pub fn new(
-        io: LocalDiskDelegator,
+        io: LocalDisk,
         uid: PartitionUId,
         storage_id: StorageId,
         writable_func: impl Fn(u64) -> bool + Send + Sync + 'static,
@@ -73,7 +73,7 @@ impl PartitionFile {
         }
     }
 
-    pub fn io(&self) -> &LocalDiskDelegator {
+    pub fn io(&self) -> &LocalDisk {
         &self.inner.io
     }
 
@@ -120,6 +120,20 @@ impl PartitionFile {
         Ok(())
     }
 
+    pub fn is_spillable(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.is_active() && self.file_stats().get_data_len() > 0
+    }
+
+    pub fn mark_readonly(&self) -> bool {
+        let mut state = self.inner.state.lock();
+        if *state != FileState::Active {
+            return false;
+        }
+        *state = FileState::ReadOnly;
+        true
+    }
+
     /// Claim a read-only file once for the entire upload, including retries.
     pub fn mark_upload(&self) -> bool {
         let mut state = self.inner.state.lock();
@@ -149,6 +163,11 @@ impl PartitionFile {
     pub fn is_active(&self) -> bool {
         let state = self.inner.state.lock();
         state.is_active()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.is_readonly()
     }
 
     pub fn is_readable(&self) -> bool {
@@ -192,21 +211,21 @@ impl FileState {
     pub fn is_uploaded(&self) -> bool {
         matches!(*self, Self::Uploaded)
     }
+
+    pub fn is_readonly(&self) -> bool {
+        matches!(*self, Self::ReadOnly)
+    }
 }
 
 pub struct PartitionFiles {
-    io: LocalDiskDelegator,
+    io: LocalDisk,
     partition_uid: PartitionUId,
     files: RwLock<Vec<PartitionFile>>,
     single_file_size_threshold: Option<u64>,
 }
 
 impl PartitionFiles {
-    pub fn new(
-        io: LocalDiskDelegator,
-        uid: &PartitionUId,
-        single_file_size_threshold: Option<u64>,
-    ) -> Self {
+    pub fn new(io: LocalDisk, uid: &PartitionUId, single_file_size_threshold: Option<u64>) -> Self {
         let first = Self::new_file(&io, uid, 0, single_file_size_threshold);
         Self {
             io,
@@ -217,7 +236,7 @@ impl PartitionFiles {
     }
 
     fn new_file(
-        io: &LocalDiskDelegator,
+        io: &LocalDisk,
         uid: &PartitionUId,
         storage_id: StorageId,
         threshold: Option<u64>,
@@ -272,6 +291,14 @@ impl PartitionFiles {
             .collect())
     }
 
+    pub fn get_spillable_file(&self) -> Option<PartitionFile> {
+        self.files
+            .read()
+            .last()
+            .filter(|file| file.is_spillable())
+            .cloned()
+    }
+
     pub fn total_size(&self) -> u64 {
         self.files
             .read()
@@ -295,7 +322,7 @@ mod tests {
         let path = dir.path().display().to_string();
         let runtime = crate::runtime::manager::RuntimeManager::default();
         let config = crate::config::LocalfileStoreConfig::new(vec![path.clone()]);
-        let disk = LocalDiskDelegator::new(&runtime, &path, &config);
+        let disk = LocalDisk::new(&runtime, &path, &config);
         let files = PartitionFiles::new(disk, &uid, Some(10));
         let first = files.get_writable_file()?;
         let paths = first.to_paths()?;

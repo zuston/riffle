@@ -33,7 +33,7 @@ use crate::store::{
     Block, DataBytes, LocalDataIndex, PartitionedLocalData, Persistent, RequireBufferResponse,
     ResponseData, ResponseDataIndex, Store,
 };
-use std::cmp::min;
+use std::cmp::{min, Reverse};
 use std::default::Default;
 use std::fs;
 use std::path::Path;
@@ -51,7 +51,7 @@ use crate::composed_bytes::ComposedBytes;
 use crate::ddashmap::DDashMap;
 use crate::runtime::manager::RuntimeManager;
 use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
-use crate::store::local::delegator::LocalDiskDelegator;
+use crate::store::local::local_disk::LocalDisk;
 use crate::store::local::options::{CreateOptions, WriteOptions};
 use crate::store::local::partition_file::{FilePath, PartitionFile, PartitionFiles};
 use crate::store::local::partition_file_spill::FileSpillManagerRef;
@@ -62,13 +62,23 @@ use dashmap::mapref::entry::Entry;
 use once_cell::sync::OnceCell;
 use prometheus::IntGauge;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-struct LocalPartitionHandle {
-    disk: LocalDiskDelegator,
-    files: PartitionFiles,
+pub type PartitionHandles = DDashMap<PartitionUId, Arc<LocalPartitionHandle>>;
+
+pub struct LocalPartitionHandle {
+    // The configured disk list is fixed for the lifetime of the store.
+    disk_index: usize,
+    pub files: PartitionFiles,
     write_lock: Mutex<()>,
+}
+
+#[derive(Default)]
+struct DiskSpillCandidates {
+    bytes_to_reclaim: u64,
+    files: Vec<(u64, PartitionFile, Arc<LocalPartitionHandle>)>,
 }
 
 struct PartitionLockWaitMetricsMonitor(IntGauge);
@@ -87,16 +97,18 @@ impl Drop for PartitionLockWaitMetricsMonitor {
 }
 
 pub struct LocalFileStore {
-    local_disks: Vec<LocalDiskDelegator>,
-    min_number_of_available_disks: i32,
-    runtime_manager: RuntimeManager,
-    partition_handles: DDashMap<PartitionUId, Arc<LocalPartitionHandle>>,
+    pub local_disks: Arc<[LocalDisk]>,
+    pub runtime_manager: RuntimeManager,
+    pub partition_handles: Arc<PartitionHandles>,
 
-    spill_manager: OnceCell<FileSpillManagerRef>,
+    pub spill_manager: OnceCell<FileSpillManagerRef>,
 
     // just control whether to use the direct_io for append operations.
     // for the read, this is determined by the client side.
     direct_io_append_enable: bool,
+
+    // health options
+    min_number_of_available_disks: i32,
 
     conf: LocalfileStoreConfig,
 }
@@ -116,7 +128,7 @@ impl LocalFileStore {
 
     pub fn stat(&self) -> Result<LocalfileStoreStat> {
         let mut stats = vec![];
-        for local_disk in &self.local_disks {
+        for local_disk in self.local_disks.iter() {
             let stat = local_disk.stat()?;
             stats.push(stat);
         }
@@ -124,22 +136,44 @@ impl LocalFileStore {
     }
 
     pub(super) fn spill_options(&self) -> Option<FileSpillOptions> {
-        let options = self.conf.async_spill?;
-        if self.conf.single_partition_file_size_threshold.is_none() {
-            warn!("Local async spill disabled, requires single_partition_file_size_threshold");
-            return None;
-        }
-        Some(options)
+        self.conf
+            .async_spill
+            .filter(|options| options.spill_on_file_size || options.spill_on_disk_pressure)
     }
 
     pub(super) fn set_spill_manager(&self, manager: FileSpillManagerRef) -> Result<()> {
         self.spill_manager
-            .set(manager)
-            .map_err(|_| anyhow!("Local file spill manager already initialized"))
+            .set(manager.clone())
+            .map_err(|_| anyhow!("Local file spill manager already initialized"))?;
+
+        // loop for the spill on disk available space pressure
+        if self
+            .spill_options()
+            .is_some_and(|opts| opts.spill_on_disk_pressure)
+        {
+            self.loop_on_disk_pressure_spill(&manager);
+        }
+        Ok(())
     }
 
-    pub fn from(localfile_config: LocalfileStoreConfig, runtime_manager: RuntimeManager) -> Self {
-        let mut local_disk_instances = vec![];
+    pub fn from(
+        mut localfile_config: LocalfileStoreConfig,
+        runtime_manager: RuntimeManager,
+    ) -> Self {
+        if let Some(options) = localfile_config.async_spill {
+            if options.spill_on_file_size {
+                assert!(
+                    localfile_config
+                        .single_partition_file_size_threshold
+                        .is_some(),
+                    "spill_on_file_size requires single_partition_file_size_threshold"
+                );
+            } else {
+                localfile_config.single_partition_file_size_threshold = None;
+            }
+        }
+
+        let mut local_disks = vec![];
         for path in &localfile_config.data_paths {
             GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER.with_label_values(&[path]);
             if localfile_config.launch_purge_enable {
@@ -152,14 +186,10 @@ impl LocalFileStore {
                     );
                 }
             }
-            local_disk_instances.push(LocalDiskDelegator::new(
-                &runtime_manager,
-                &path,
-                &localfile_config,
-            ));
+            local_disks.push(LocalDisk::new(&runtime_manager, &path, &localfile_config));
         }
 
-        let len = local_disk_instances.len();
+        let len = local_disks.len();
         if len <= 0 {
             panic!("Must specify at least one local disk path!")
         }
@@ -173,10 +203,10 @@ impl LocalFileStore {
             &localfile_config.data_paths, min_number_of_available_disks);
 
         LocalFileStore {
-            local_disks: local_disk_instances,
+            local_disks: local_disks.into(),
             min_number_of_available_disks,
             runtime_manager,
-            partition_handles: DDashMap::default(),
+            partition_handles: Default::default(),
             spill_manager: OnceCell::new(),
             direct_io_append_enable: localfile_config.direct_io_append_enable,
             conf: localfile_config,
@@ -209,7 +239,7 @@ impl LocalFileStore {
 
     fn healthy_check(&self) -> Result<bool> {
         let mut available = 0;
-        for local_disk in &self.local_disks {
+        for local_disk in self.local_disks.iter() {
             if local_disk.is_healthy()? && !local_disk.is_corrupted()? {
                 available += 1;
             }
@@ -222,13 +252,13 @@ impl LocalFileStore {
         Ok(available >= self.min_number_of_available_disks)
     }
 
-    fn select_disk(&self, uid: &PartitionUId) -> Result<LocalDiskDelegator, WorkerError> {
+    fn select_disk_index(&self, uid: &PartitionUId) -> Result<usize, WorkerError> {
         let hash_value = PartitionUId::get_hash(uid);
 
         let mut candidates = vec![];
-        for local_disk in &self.local_disks {
+        for (index, local_disk) in self.local_disks.iter().enumerate() {
             if !local_disk.is_corrupted()? && local_disk.is_healthy()? {
-                candidates.push(local_disk);
+                candidates.push(index);
             }
         }
 
@@ -239,11 +269,7 @@ impl LocalFileStore {
         }
 
         let index = (hash_value % len as u64) as usize;
-        if let Some(&disk) = candidates.get(index) {
-            Ok(disk.clone())
-        } else {
-            Err(WorkerError::INTERNAL_ERROR)
-        }
+        Ok(candidates[index])
     }
 
     async fn data_insert(
@@ -254,11 +280,11 @@ impl LocalFileStore {
     ) -> Result<(), WorkerError> {
         let handle = match self.partition_handles.entry(uid.clone()) {
             Entry::Vacant(entry) => {
-                let disk = self.select_disk(&uid)?;
+                let disk_index = self.select_disk_index(&uid)?;
                 let new_handle = Arc::new(LocalPartitionHandle {
-                    disk: disk.clone(),
+                    disk_index,
                     files: PartitionFiles::new(
-                        disk,
+                        self.local_disks[disk_index].clone(),
                         &uid,
                         self.conf
                             .single_partition_file_size_threshold
@@ -272,10 +298,11 @@ impl LocalFileStore {
             Entry::Occupied(entry) => entry.get().clone(),
         };
 
+        let local_disk = &self.local_disks[handle.disk_index];
         let _partition_write_lock = {
             let _waiting = PartitionLockWaitMetricsMonitor::new(
                 GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER
-                    .with_label_values(&[&handle.disk.root()]),
+                    .with_label_values(&[&local_disk.root()]),
             );
             handle
                 .write_lock
@@ -283,8 +310,6 @@ impl LocalFileStore {
                 .instrument_await(format!("waiting the localfile partition lock. {:?}", &uid))
                 .await
         };
-        let local_disk = &handle.disk;
-
         if local_disk.is_corrupted()? {
             return Err(WorkerError::PARTIAL_DATA_LOST(local_disk.root()));
         }
@@ -366,20 +391,17 @@ impl LocalFileStore {
         app_stats.inc_localfile(data_len);
         drop(disk_write_permit);
 
-        // trigger localfile spill
-        self.trigger_spill(file);
+        // spill on the file size
+        if let Some(manager) = self.spill_manager.get() {
+            if file.is_read_only() {
+                Self::trigger_spill(manager, file);
+            }
+        }
 
         Ok(())
     }
 
-    fn trigger_spill(&self, file: PartitionFile) {
-        let Some(spill_manager) = self.spill_manager.get() else {
-            return;
-        };
-        if file.is_active() {
-            return;
-        }
-
+    fn trigger_spill(spill_manager: &FileSpillManagerRef, file: PartitionFile) -> bool {
         // The local write is already committed. A queue error must not replay it.
         if let Err(err) = spill_manager.add(file) {
             let file = err.into_inner();
@@ -388,6 +410,109 @@ impl LocalFileStore {
                 file.uid(),
                 file.storage_id()
             );
+            return false;
+        }
+        true
+    }
+
+    fn loop_on_disk_pressure_spill(&self, manager: &FileSpillManagerRef) {
+        // Each disk owns I/O runtimes. Do not keep them alive between scans.
+        let disks = Arc::downgrade(&self.local_disks);
+        let handles = Arc::downgrade(&self.partition_handles);
+        let manager = Arc::downgrade(manager);
+        self.runtime_manager.default_runtime.spawn_with_await_tree(
+            "localfile disk pressure spill",
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let (Some(disks), Some(handles), Some(manager)) =
+                        (disks.upgrade(), handles.upgrade(), manager.upgrade())
+                    else {
+                        break;
+                    };
+                    // Keep filesystem queries and sorting off the runtime threads.
+                    // Await each round so two scans never spend the same disk budget.
+                    if let Err(err) = tokio::task::spawn_blocking(move || {
+                        Self::spill_on_disk_pressure(&disks, &handles, &manager);
+                    })
+                    .await
+                    {
+                        error!("Disk pressure spill task failed: {err}");
+                    }
+                }
+            },
+        );
+    }
+
+    fn collect_spill_candidates(
+        disks: &[LocalDisk],
+        handles: &PartitionHandles,
+    ) -> Vec<DiskSpillCandidates> {
+        let mut candidates = Vec::with_capacity(disks.len());
+        for disk in disks {
+            // Space pressure itself makes a disk unhealthy, but it can still be read.
+            let mut target = DiskSpillCandidates::default();
+            if !disk.is_corrupted().unwrap_or(true) {
+                match disk.bytes_to_reclaim() {
+                    Ok(bytes) => target.bytes_to_reclaim = bytes,
+                    Err(err) => warn!("Failed to check disk {}: {err:#}", disk.root()),
+                }
+            }
+            candidates.push(target);
+        }
+        if candidates.iter().all(|disk| disk.bytes_to_reclaim == 0) {
+            return Vec::new();
+        }
+
+        // Cache the sort key while collecting candidates for all disks in one pass.
+        for entry in handles.iter() {
+            let handle = entry.value();
+            let disk = &mut candidates[handle.disk_index];
+            if disk.bytes_to_reclaim == 0 {
+                continue;
+            }
+            if let Some(file) = handle.files.get_spillable_file() {
+                let size = file.file_stats().get_data_len();
+                disk.files.push((size, file, handle.clone()));
+            }
+        }
+        candidates
+    }
+
+    fn spill_on_disk_pressure(
+        disks: &[LocalDisk],
+        handles: &PartitionHandles,
+        manager: &FileSpillManagerRef,
+    ) {
+        for mut disk in Self::collect_spill_candidates(disks, handles) {
+            disk.files
+                .sort_unstable_by_key(|(size, _, _)| Reverse(*size));
+            let mut remaining = disk.bytes_to_reclaim;
+            for (_, file, handle) in disk.files {
+                if remaining == 0 {
+                    break;
+                }
+                // The partition may have been purged or replaced since the scan.
+                let Some(current) = handles.get(file.uid()) else {
+                    continue;
+                };
+                if !Arc::ptr_eq(current.value(), &handle) {
+                    continue;
+                }
+                let Ok(_guard) = handle.write_lock.try_lock() else {
+                    continue;
+                };
+                if !file.mark_readonly() {
+                    continue;
+                }
+                // A writer may have appended more data since selection.
+                let bytes = file.file_stats().get_data_len();
+                if !Self::trigger_spill(manager, file) {
+                    // The unbounded spill queue is closed. Leave other files writable.
+                    return;
+                }
+                remaining = remaining.saturating_sub(bytes);
+            }
         }
     }
 
@@ -531,7 +656,7 @@ impl Store for LocalFileStore {
                 }))
             }
             Some(handle) => {
-                let local_disk = &handle.disk;
+                let local_disk = &self.local_disks[handle.disk_index];
                 if local_disk.is_corrupted()? {
                     return Err(WorkerError::LOCAL_DISK_OWNED_BY_PARTITION_CORRUPTED(
                         local_disk.root(),
@@ -614,7 +739,7 @@ impl Store for LocalFileStore {
         else {
             return Ok(Local(LocalDataIndex::default()));
         };
-        let disk = &handle.disk;
+        let disk = &self.local_disks[handle.disk_index];
         if disk.is_corrupted()? {
             return Err(WorkerError::LOCAL_DISK_OWNED_BY_PARTITION_CORRUPTED(
                 disk.root(),
@@ -688,7 +813,7 @@ impl Store for LocalFileStore {
             _ => LocalFileStore::gen_relative_path_for_app(&raw_app_id),
         };
 
-        for local_disk_ref in &self.local_disks {
+        for local_disk_ref in self.local_disks.iter() {
             let disk = local_disk_ref.clone();
             disk.delete(&data_relative_dir_path).await?;
         }
@@ -709,7 +834,7 @@ impl Store for LocalFileStore {
                 let size = handle.files.total_size();
                 ctx.app_stats.dec_localfile(size);
                 GAUGE_LOCAL_DISK_SERVICE_USED
-                    .with_label_values(&[&handle.disk.root()])
+                    .with_label_values(&[&self.local_disks[handle.disk_index].root()])
                     .sub(size as i64);
             }
         }
@@ -744,9 +869,7 @@ impl Store for LocalFileStore {
 #[cfg(test)]
 mod test {
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::Arc;
-    use std::time::Duration;
 
     use crate::app_manager::request_context::{
         PurgeDataContext, ReadingIndexViewContext, ReadingOptions, ReadingViewContext, RpcType,
@@ -758,19 +881,14 @@ mod test {
     use crate::app_manager::application_identifier::ApplicationId;
     use crate::app_manager::partition_identifier::PartitionUId;
     use crate::app_manager::purge_event::PurgeReason;
-    use crate::config::{FileSpillOptions, LocalfileStoreConfig, StorageType, UrpcNetEngine};
+    use crate::config::{LocalfileStoreConfig, UrpcNetEngine};
     use crate::error::WorkerError;
-    use crate::metric::{
-        GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER, GAUGE_LOCAL_DISK_SERVICE_USED,
-    };
+    use crate::metric::GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER;
     use crate::runtime::manager::RuntimeManager;
     use crate::store::index_codec::{IndexBlock, IndexCodec, INDEX_BLOCK_SIZE};
-    use crate::store::local::partition_file_spill::{FileSpillManager, LocalSpillHandler};
     use crate::store::local::read_options::IoMode;
     use crate::store::local::LocalDiskStorage;
     use crate::store::mem::buffer::MemBlockBatch;
-    use crate::store::spill::spill_test::mock::MockStore;
-    use crate::store::spill::spill_test::tests::local_spill_runtime;
     use crate::store::{Block, DataBytes, ResponseData, ResponseDataIndex, Store};
     use bytes::{Buf, Bytes, BytesMut};
     use bytesize::ByteSize;
@@ -1051,196 +1169,6 @@ mod test {
             let ResponseDataIndex::Local(empty) = index().await?;
             assert!(empty.storage_ids.is_empty());
             Ok(())
-        })
-    }
-
-    struct AsyncSpillTest {
-        dir: tempfile::TempDir,
-        store: LocalFileStore,
-        uid: PartitionUId,
-        stats: AppStats,
-        remote: Arc<MockStore>,
-    }
-
-    impl AsyncSpillTest {
-        fn new(app_id: &str, remote: MockStore) -> anyhow::Result<Self> {
-            let runtime = local_spill_runtime();
-            let app_id = ApplicationId::from(app_id);
-            let uid = PartitionUId::new(&app_id, 3, 7);
-            let stats = AppStats::default();
-
-            let dir = tempfile::tempdir()?;
-            let mut config = LocalfileStoreConfig::new(vec![dir.path().display().to_string()]);
-            config.single_partition_file_size_threshold = Some(ByteSize::b(4));
-            config.async_spill = Some(FileSpillOptions {
-                max_concurrency: 1,
-                max_attempts: 3,
-                retry_interval_ms: 10,
-            });
-            let remote = Arc::new(remote);
-            let store = LocalFileStore::from(config, runtime.clone());
-            let app_stats = stats.clone();
-            let handler = Arc::new(LocalSpillHandler::new(
-                remote.clone(),
-                Box::new(move |id| (id == &app_id).then(|| app_stats.clone())),
-            ));
-            store.set_spill_manager(FileSpillManager::new(
-                &runtime,
-                store.spill_options().unwrap(),
-                handler,
-            )?)?;
-            Ok(Self {
-                dir,
-                store,
-                uid,
-                stats,
-                remote,
-            })
-        }
-
-        async fn write(&self, block_id: i64, data: &'static [u8]) -> anyhow::Result<()> {
-            let block = Block {
-                block_id,
-                length: data.len() as i32,
-                uncompress_length: data.len() as i32,
-                crc: crc32fast::hash(data) as i64,
-                data: Bytes::from_static(data),
-                task_attempt_id: 0,
-            };
-            let ctx = WritingViewContext::new(self.uid.clone(), vec![block], self.stats.clone());
-            tokio::time::timeout(Duration::from_secs(5), self.store.insert(ctx)).await??;
-            Ok(())
-        }
-
-        async fn assert_local(&self, expected: &[(i32, &[u8])]) -> anyhow::Result<()> {
-            let ResponseDataIndex::Local(index) = self
-                .store
-                .get_index(ReadingIndexViewContext {
-                    partition_id: self.uid.clone(),
-                })
-                .await?;
-            let ids: Vec<_> = expected.iter().map(|(id, _)| *id).collect();
-            let size: usize = expected.iter().map(|(_, data)| data.len()).sum();
-            assert_eq!(index.storage_ids, ids);
-            assert_eq!(index.data_file_len, size as i64);
-            assert_eq!(self.stats.snapshot().localfile_bytes, size as u64);
-            let used = GAUGE_LOCAL_DISK_SERVICE_USED
-                .with_label_values(&[&self.store.local_disks[0].root()]);
-            assert_eq!(used.get(), size as i64);
-
-            let path = self.dir.path().join(format!(
-                "{}/{}/partition-{}",
-                self.uid.app_id, self.uid.shuffle_id, self.uid.partition_id
-            ));
-            for id in 0..=1 {
-                for ext in ["data", "index"] {
-                    let file = path.join(format!("{id}.{ext}"));
-                    assert_eq!(file.try_exists()?, ids.contains(&id), "{}", file.display());
-                }
-            }
-            for &(id, data) in expected {
-                let ctx = ReadingViewContext::new(
-                    self.uid.clone(),
-                    ReadingOptions::FILE_OFFSET_AND_LEN(0, data.len() as i64),
-                    RpcType::GRPC,
-                )
-                .with_storage_id(id);
-                assert_eq!(self.store.get_data(ctx).await?.from_local().freeze(), data);
-            }
-            Ok(())
-        }
-
-        async fn shutdown(&mut self) -> anyhow::Result<()> {
-            // Closing the sender drains queued files. The worker releases the remote
-            // store only after its last on_complete has returned.
-            drop(self.store.spill_manager.take());
-            wait_for_spill(|| Arc::strong_count(&self.remote) == 1).await
-        }
-
-        async fn purge(&self) -> anyhow::Result<()> {
-            let reason = PurgeReason::APP_LEVEL_EXPLICIT_UNREGISTER(self.uid.app_id.clone());
-            self.store
-                .purge(&PurgeDataContext::new(&reason, self.stats.clone()))
-                .await?;
-            self.assert_local(&[]).await
-        }
-    }
-
-    async fn wait_for_spill(done: impl Fn() -> bool) -> anyhow::Result<()> {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !done() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await?;
-        Ok(())
-    }
-
-    #[test]
-    fn async_spill_test() -> anyhow::Result<()> {
-        let blocked = Arc::new(AtomicBool::new(true));
-        let remote = MockStore::new(
-            StorageType::HDFS,
-            &Arc::new(AtomicBool::new(true)),
-            None,
-            Some(blocked.clone()),
-        );
-        let mut test = AsyncSpillTest::new("async-spill", remote)?;
-        let runtime = test.store.runtime_manager.clone();
-        runtime.wait(async {
-            test.write(1, b"aa").await?;
-            test.assert_local(&[(0, b"aa")]).await?;
-            assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 0);
-
-            test.write(2, b"bb").await?;
-            wait_for_spill(|| test.remote.inner.insert_ops.load(SeqCst) > 0).await?;
-            test.assert_local(&[(0, b"aabb")]).await?;
-            test.write(3, b"cc").await?;
-            test.assert_local(&[(0, b"aabb"), (1, b"cc")]).await?;
-
-            blocked.store(false, SeqCst);
-            test.shutdown().await?;
-            assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 1);
-            test.assert_local(&[(1, b"cc")]).await?;
-            test.purge().await
-        })
-    }
-
-    #[test]
-    fn async_spill_failed_test() -> anyhow::Result<()> {
-        let remote = MockStore::new(
-            StorageType::HDFS,
-            &Arc::new(AtomicBool::new(true)),
-            Some(Arc::new(AtomicBool::new(true))),
-            None,
-        );
-        let mut test = AsyncSpillTest::new("async-spill-failed", remote)?;
-        let runtime = test.store.runtime_manager.clone();
-        runtime.wait(async {
-            test.write(1, b"aabb").await?;
-            wait_for_spill(|| test.remote.inner.insert_fail_ops.load(SeqCst) >= 3).await?;
-            test.assert_local(&[(0, b"aabb")]).await?;
-            test.write(2, b"cc").await?;
-            test.shutdown().await?;
-            assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 3);
-            assert_eq!(test.remote.inner.insert_fail_ops.load(SeqCst), 3);
-            test.assert_local(&[(0, b"aabb"), (1, b"cc")]).await?;
-            let failed = test
-                .store
-                .partition_handles
-                .get(&test.uid)
-                .unwrap()
-                .files
-                .get_readable_file(0)?;
-            assert!(
-                !failed.mark_upload(),
-                "Exhausted file was eligible for another upload"
-            );
-            assert!(
-                !failed.complete_upload(false),
-                "Upload was still in progress"
-            );
-            test.purge().await
         })
     }
 

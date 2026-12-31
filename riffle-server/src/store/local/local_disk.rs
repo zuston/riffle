@@ -45,11 +45,11 @@ use tokio::time::{timeout, Instant};
 use tracing::{info, Instrument};
 
 #[derive(Clone)]
-pub struct LocalDiskDelegator {
+pub struct LocalDisk {
     inner: Arc<Inner>,
 }
 
-impl Deref for LocalDiskDelegator {
+impl Deref for LocalDisk {
     type Target = Handler;
 
     fn deref(&self) -> &Self::Target {
@@ -57,8 +57,8 @@ impl Deref for LocalDiskDelegator {
     }
 }
 
-unsafe impl Send for LocalDiskDelegator {}
-unsafe impl Sync for LocalDiskDelegator {}
+unsafe impl Send for LocalDisk {}
+unsafe impl Sync for LocalDisk {}
 
 struct Inner {
     root: String,
@@ -73,6 +73,10 @@ struct Inner {
     high_watermark: f32,
     low_watermark: f32,
 
+    // for localfile -> remote storage spill
+    spill_watermarks: SpillWatermarks,
+    in_flight_spill_bytes: AtomicU64,
+
     healthy_check_interval_sec: u64,
 
     // only for the test case
@@ -80,14 +84,39 @@ struct Inner {
     available_ref: OnceCell<Arc<AtomicU64>>,
 }
 
-impl LocalDiskDelegator {
+struct SpillWatermarks {
+    high: f64,
+    low: f64,
+}
+
+impl SpillWatermarks {
+    fn from_config(config: &LocalfileStoreConfig) -> Self {
+        let options = config.async_spill.unwrap_or_default();
+        let high = options
+            .disk_spill_high_watermark_ratio
+            .unwrap_or(f64::from(config.disk_high_watermark));
+        let low = options
+            .disk_spill_low_watermark_ratio
+            .unwrap_or(f64::from(config.disk_low_watermark));
+        if options.spill_on_disk_pressure {
+            assert!(
+                0.0 < low && low < high && high <= 1.0,
+                "disk spill watermarks must satisfy 0 < low < high <= 1, got low={low}, high={high}"
+            );
+        }
+        Self { high, low }
+    }
+}
+
+impl LocalDisk {
     pub fn new(
         runtime_manager: &RuntimeManager,
         root: &str,
         config: &LocalfileStoreConfig,
-    ) -> LocalDiskDelegator {
+    ) -> LocalDisk {
         let high_watermark = config.disk_high_watermark;
         let low_watermark = config.disk_low_watermark;
+        let spill_watermarks = SpillWatermarks::from_config(config);
         assert!(
             config.write_concurrency_per_disk > 0,
             "write_concurrency_per_disk must be greater than 0"
@@ -145,7 +174,7 @@ impl LocalDiskDelegator {
             .layer(MetricsLayer::new(root))
             .build();
 
-        let delegator = Self {
+        let local_disk = Self {
             inner: Arc::new(Inner {
                 root: root.to_owned(),
                 io_handler,
@@ -155,6 +184,8 @@ impl LocalDiskDelegator {
                 is_operation_normal: Arc::new(AtomicBool::new(true)),
                 high_watermark,
                 low_watermark,
+                spill_watermarks,
+                in_flight_spill_bytes: AtomicU64::new(0),
                 healthy_check_interval_sec: config.disk_healthy_check_interval_sec,
                 capacity_ref: Default::default(),
                 available_ref: Default::default(),
@@ -166,20 +197,23 @@ impl LocalDiskDelegator {
         {
             info!("Starting the disk:{} checker", root);
             let runtime = runtime_manager.clone().default_runtime.clone();
-            let io_delegator = delegator.clone();
+            let local_disk_clone = local_disk.clone();
             let span = format!("disk[{}] checker", root);
             runtime.spawn_with_await_tree(&span, async move {
-                info!("starting the disk[{}] checker", &io_delegator.inner.root);
-                if let Err(e) = io_delegator.schedule_check().await {
+                info!(
+                    "starting the disk[{}] checker",
+                    &local_disk_clone.inner.root
+                );
+                if let Err(e) = local_disk_clone.schedule_check().await {
                     error!(
                         "disk[{}] checker exit. err: {:?}",
-                        &io_delegator.inner.root, e
+                        &local_disk_clone.inner.root, e
                     )
                 }
             });
         }
 
-        delegator
+        local_disk
     }
 
     pub fn with_capacity(&self, capacity_ref: Arc<AtomicU64>) {
@@ -287,6 +321,37 @@ impl LocalDiskDelegator {
             root: self.root(),
             used_ratio,
         })
+    }
+
+    pub fn inc_in_flight_spill_bytes(&self, bytes: u64) {
+        self.inner
+            .in_flight_spill_bytes
+            .update(SeqCst, SeqCst, |current| current.saturating_add(bytes));
+    }
+
+    pub fn dec_in_flight_spill_bytes(&self, bytes: u64) {
+        self.inner
+            .in_flight_spill_bytes
+            .update(SeqCst, SeqCst, |current| current.saturating_sub(bytes));
+    }
+
+    pub fn bytes_to_reclaim(&self) -> Result<u64> {
+        if self.is_corrupted()? {
+            return Ok(0);
+        }
+
+        let spill = &self.inner.spill_watermarks;
+        let capacity = self.get_disk_capacity()?;
+        let used = capacity.saturating_sub(self.get_disk_available()?);
+        if capacity == 0 || used as f64 / capacity as f64 <= spill.high {
+            return Ok(0);
+        }
+        let mut target_used = (capacity as f64 * spill.low) as u64;
+        if target_used as f64 / capacity as f64 >= spill.low {
+            target_used = target_used.saturating_sub(1);
+        }
+        let in_flight = self.inner.in_flight_spill_bytes.load(SeqCst);
+        Ok(used.saturating_sub(target_used).saturating_sub(in_flight))
     }
 
     async fn capacity_check(&self) -> Result<bool> {
@@ -417,7 +482,7 @@ impl LocalDiskDelegator {
     }
 }
 
-impl LocalDiskStorage for LocalDiskDelegator {
+impl LocalDiskStorage for LocalDisk {
     fn is_healthy(&self) -> Result<bool> {
         if self.inner.is_operation_normal.load(SeqCst) && self.inner.is_space_enough.load(SeqCst) {
             Ok(true)
@@ -436,7 +501,7 @@ mod test {
     use crate::config::LocalfileStoreConfig;
     use crate::runtime::manager::{create_runtime, RuntimeManager};
     use crate::runtime::Runtime;
-    use crate::store::local::delegator::LocalDiskDelegator;
+    use crate::store::local::local_disk::LocalDisk;
     use crate::store::local::LocalDiskStorage;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering::SeqCst;
@@ -454,26 +519,26 @@ mod test {
         config.disk_healthy_check_interval_sec = 2;
 
         let runtime_manager = RuntimeManager::default();
-        let delegator = LocalDiskDelegator::new(&runtime_manager, &temp_path, &config);
+        let local_disk = LocalDisk::new(&runtime_manager, &temp_path, &config);
 
         let capacity = Arc::new(AtomicU64::new(100));
         let available = Arc::new(AtomicU64::new(90));
 
-        delegator.with_capacity(capacity.clone());
-        delegator.with_available(available.clone());
+        local_disk.with_capacity(capacity.clone());
+        local_disk.with_available(available.clone());
 
         // case1
-        assert!(delegator.is_healthy()?);
+        assert!(local_disk.is_healthy()?);
 
         // case2
         available.store(10, SeqCst);
         awaitility::at_most(Duration::from_secs(5))
-            .until(|| delegator.is_healthy().unwrap() == false);
+            .until(|| local_disk.is_healthy().unwrap() == false);
 
         // case3
         available.store(90, SeqCst);
         awaitility::at_most(Duration::from_secs(5))
-            .until(|| delegator.is_healthy().unwrap() == true);
+            .until(|| local_disk.is_healthy().unwrap() == true);
 
         Ok(())
     }
@@ -494,13 +559,13 @@ mod test {
 
         let runtime = create_runtime(1, "");
         let runtime_manager = RuntimeManager::default();
-        let delegator = LocalDiskDelegator::new(&runtime_manager, &temp_path, &config);
+        let local_disk = LocalDisk::new(&runtime_manager, &temp_path, &config);
 
         let capacity = Arc::new(AtomicU64::new(100));
         let available = Arc::new(AtomicU64::new(30)); // 70 used, 70/100 = 0.7
 
-        delegator.with_capacity(capacity.clone());
-        delegator.with_available(available.clone());
+        local_disk.with_capacity(capacity.clone());
+        local_disk.with_available(available.clone());
 
         for (free, expected_healthy) in [
             (30, true),  // Healthy in the hysteresis band.
@@ -516,16 +581,16 @@ mod test {
             (51, true),
         ] {
             available.store(free, Ordering::SeqCst);
-            let healthy = runtime.block_on(delegator.capacity_check())?;
+            let healthy = runtime.block_on(local_disk.capacity_check())?;
             assert_eq!(healthy, expected_healthy, "available capacity: {free}");
 
             // Apply each result just as schedule_check does before the next check.
             if healthy {
-                delegator.mark_space_sufficient()?;
+                local_disk.mark_space_sufficient()?;
             } else {
-                delegator.mark_space_insufficient()?;
+                local_disk.mark_space_insufficient()?;
             }
-            assert_eq!(delegator.is_healthy()?, expected_healthy);
+            assert_eq!(local_disk.is_healthy()?, expected_healthy);
         }
 
         Ok(())
@@ -545,8 +610,8 @@ mod test {
             LocalfileStoreConfig::new(vec![first_temp_path.clone(), second_temp_path.clone()]);
         config.write_concurrency_per_disk = 1;
 
-        let first_disk = LocalDiskDelegator::new(&runtime_manager, &first_temp_path, &config);
-        let second_disk = LocalDiskDelegator::new(&runtime_manager, &second_temp_path, &config);
+        let first_disk = LocalDisk::new(&runtime_manager, &first_temp_path, &config);
+        let second_disk = LocalDisk::new(&runtime_manager, &second_temp_path, &config);
 
         runtime_manager.wait(async {
             let first_permit = first_disk.acquire_write_permit().await?;
@@ -589,9 +654,9 @@ mod test {
 
         let runtime = create_runtime(1, "");
         let runtime_manager = RuntimeManager::default();
-        let delegator = LocalDiskDelegator::new(&runtime_manager, &temp_path, &config);
+        let local_disk = LocalDisk::new(&runtime_manager, &temp_path, &config);
 
-        runtime.block_on(delegator.write_read_check())?;
+        runtime.block_on(local_disk.write_read_check())?;
 
         Ok(())
     }
@@ -614,41 +679,41 @@ mod test {
 
         let runtime = create_runtime(1, "");
         let runtime_manager = RuntimeManager::default();
-        let delegator = LocalDiskDelegator::new(&runtime_manager, &temp_path, &config);
+        let local_disk = LocalDisk::new(&runtime_manager, &temp_path, &config);
 
         let capacity = Arc::new(AtomicU64::new(100));
         let available = Arc::new(AtomicU64::new(90));
-        delegator.with_capacity(capacity.clone());
-        delegator.with_available(available.clone());
+        local_disk.with_capacity(capacity.clone());
+        local_disk.with_available(available.clone());
 
-        let delegator_clone = delegator.clone();
+        let local_disk_clone = local_disk.clone();
         let handle = runtime.spawn(async move {
             let mut count = 0;
             loop {
                 if count >= 3 {
                     break;
                 }
-                delegator_clone.schedule_check().await.ok();
+                local_disk_clone.schedule_check().await.ok();
                 count += 1;
             }
         });
 
         awaitility::at_most(Duration::from_secs(3))
-            .until(|| delegator.is_healthy().unwrap() == true);
+            .until(|| local_disk.is_healthy().unwrap() == true);
 
         available.store(10, Ordering::SeqCst);
         awaitility::at_most(Duration::from_secs(3))
-            .until(|| delegator.is_healthy().unwrap() == false);
+            .until(|| local_disk.is_healthy().unwrap() == false);
 
         available.store(90, Ordering::SeqCst);
         awaitility::at_most(Duration::from_secs(3))
-            .until(|| delegator.is_healthy().unwrap() == true);
+            .until(|| local_disk.is_healthy().unwrap() == true);
 
-        delegator.mark_operation_abnormal();
-        assert!(!delegator.is_healthy().unwrap());
+        local_disk.mark_operation_abnormal();
+        assert!(!local_disk.is_healthy().unwrap());
 
-        delegator.mark_operation_normal();
-        assert!(delegator.is_healthy().unwrap());
+        local_disk.mark_operation_normal();
+        assert!(local_disk.is_healthy().unwrap());
 
         drop(handle);
 
