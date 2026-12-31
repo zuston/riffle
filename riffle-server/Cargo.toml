@@ -56,6 +56,7 @@ hdfs = ["dep:hdfs-native"]
 
 gcs = ["dep:opendal", "opendal/services-gcs"]
 s3 = ["dep:opendal", "opendal/services-s3"]
+s3-test = ["s3", "dep:fakes3"]
 
 hdrs = ["hdfs", "dep:hdrs"]
 
@@ -102,6 +103,7 @@ pprof = { workspace = true, features = ["flamegraph", "protobuf-codec", "protobu
 tempfile = { workspace = true }
 once_cell = { workspace = true }
 opendal = { workspace = true, optional = true }
+fakes3 = { version = "0.1.4", optional = true }
 tower = { workspace = true, features = ["util", "load-shed"] }
 hyper = { workspace = true }
 pin-project-lite = { workspace = true }

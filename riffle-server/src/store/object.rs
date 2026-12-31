@@ -513,4 +513,94 @@ mod tests {
         assert_eq!(stats.snapshot().object_bytes, 0);
         Ok(())
     }
+
+    #[cfg(feature = "s3-test")]
+    #[tokio::test]
+    async fn s3_multipart_write_read_test() -> Result<()> {
+        let config = fakes3::Config::default();
+        let server = fakes3::Server::start(config.clone()).await?;
+        let uri = ROOT.parse::<ObjectUri>()?;
+        server.create_bucket(&uri.bucket)?;
+        let s3 = services::S3::default()
+            .bucket(&uri.bucket)
+            .endpoint(&server.endpoint())
+            .region("us-east-1")
+            .access_key_id(&config.access_key)
+            .secret_access_key(&config.secret_key)
+            .disable_config_load()
+            .disable_ec2_metadata();
+
+        let app_id = ApplicationId::mock();
+        let uid = PartitionUId::new(&app_id, 1, 2);
+        let chunk_size = bytesize::ByteSize::mib(5);
+        let store = ObjectStore {
+            operator: Operator::new(s3)?.finish(),
+            multipart_upload: MultipartUploadOptions {
+                enabled: true,
+                chunk_size,
+                concurrency: 2,
+            },
+            ..memory_store(&app_id, ROOT)?
+        };
+
+        // Split the block across parts 1 and 2, and the index entry across parts 2 and 3.
+        let chunk = chunk_size.as_u64() as usize;
+        let half = INDEX_BLOCK_SIZE / 2;
+        let len = 2 * chunk - half;
+        let data: Bytes = (0..len).map(|i| (i % 251) as u8).collect();
+        let block = Block {
+            block_id: 1,
+            length: len as i32,
+            uncompress_length: len as i32,
+            crc: crc32fast::hash(&data) as i64,
+            task_attempt_id: 11,
+            data: data.clone(),
+        };
+        store
+            .insert(WritingViewContext::new(
+                uid.clone(),
+                vec![block],
+                AppStats::default(),
+            ))
+            .await?;
+
+        let (parts, _) = server.requests(&fakes3::RequestFilter {
+            operation: Some("UploadPart".into()),
+            ..Default::default()
+        });
+        let mut sizes: Vec<_> = parts.iter().map(|part| part.bytes_in as usize).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [half, chunk, chunk]);
+
+        let files = store.list_remote_files(&uid).unwrap();
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.data_length, len as i64);
+        assert_eq!(file.index_length, INDEX_BLOCK_SIZE as i64);
+        let index = store
+            .operator
+            .read_with(&file.path)
+            .range(file.data_length as u64..)
+            .await?;
+        assert_eq!(index.len(), INDEX_BLOCK_SIZE);
+        let entry = IndexCodec::decode(index.to_bytes())?;
+        assert_eq!(entry.block_id, 1);
+        assert_eq!(entry.offset, 0);
+        assert_eq!(entry.length, len as i32);
+        assert_eq!(entry.uncompress_length, len as i32);
+        assert_eq!(entry.task_attempt_id, 11);
+        let actual = store
+            .operator
+            .read_with(&file.path)
+            .range(0..entry.length as u64)
+            .await?
+            .to_bytes();
+        assert_eq!(crc32fast::hash(&actual) as i64, entry.crc);
+        assert!(
+            actual == data,
+            "multipart data differs from the original block"
+        );
+        server.shutdown().await;
+        Ok(())
+    }
 }
