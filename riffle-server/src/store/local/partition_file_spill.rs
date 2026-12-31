@@ -230,7 +230,7 @@ mod tests {
     use super::*;
     use crate::app_manager::partition_identifier::PartitionUId;
     use crate::config::LocalfileStoreConfig;
-    use crate::store::local::delegator::LocalDiskDelegator;
+    use crate::store::local::local_disk::LocalDisk;
     use crate::store::local::partition_file::PartitionFiles;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -275,13 +275,14 @@ mod tests {
         let path = dir.path().display().to_string();
         let runtime = RuntimeManager::default();
         let config = LocalfileStoreConfig::new(vec![path.clone()]);
-        let disk = LocalDiskDelegator::new(&runtime, &path, &config);
+        let disk = LocalDisk::new(&runtime, &path, &config);
         let uid = PartitionUId::new(&ApplicationId::from("spill"), 1, 0);
         let files = PartitionFiles::new(disk, &uid, Some(1));
         let options = FileSpillOptions {
             max_concurrency: 2,
             max_attempts: 3,
             retry_interval_ms: 0,
+            ..Default::default()
         };
         let (started, uploads) = mpsc::channel();
         let (completed, results) = mpsc::channel();

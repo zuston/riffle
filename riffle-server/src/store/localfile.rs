@@ -51,7 +51,7 @@ use crate::composed_bytes::ComposedBytes;
 use crate::ddashmap::DDashMap;
 use crate::runtime::manager::RuntimeManager;
 use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
-use crate::store::local::delegator::LocalDiskDelegator;
+use crate::store::local::local_disk::LocalDisk;
 use crate::store::local::options::{CreateOptions, WriteOptions};
 use crate::store::local::partition_file::{FilePath, PartitionFile, PartitionFiles};
 use crate::store::local::partition_file_spill::FileSpillManagerRef;
@@ -66,7 +66,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 struct LocalPartitionHandle {
-    disk: LocalDiskDelegator,
+    disk: LocalDisk,
     files: PartitionFiles,
     write_lock: Mutex<()>,
 }
@@ -87,7 +87,7 @@ impl Drop for PartitionLockWaitMetricsMonitor {
 }
 
 pub struct LocalFileStore {
-    local_disks: Vec<LocalDiskDelegator>,
+    local_disks: Vec<LocalDisk>,
     min_number_of_available_disks: i32,
     runtime_manager: RuntimeManager,
     partition_handles: DDashMap<PartitionUId, Arc<LocalPartitionHandle>>,
@@ -139,7 +139,7 @@ impl LocalFileStore {
     }
 
     pub fn from(localfile_config: LocalfileStoreConfig, runtime_manager: RuntimeManager) -> Self {
-        let mut local_disk_instances = vec![];
+        let mut local_disks = vec![];
         for path in &localfile_config.data_paths {
             GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER.with_label_values(&[path]);
             if localfile_config.launch_purge_enable {
@@ -152,14 +152,10 @@ impl LocalFileStore {
                     );
                 }
             }
-            local_disk_instances.push(LocalDiskDelegator::new(
-                &runtime_manager,
-                &path,
-                &localfile_config,
-            ));
+            local_disks.push(LocalDisk::new(&runtime_manager, &path, &localfile_config));
         }
 
-        let len = local_disk_instances.len();
+        let len = local_disks.len();
         if len <= 0 {
             panic!("Must specify at least one local disk path!")
         }
@@ -173,7 +169,7 @@ impl LocalFileStore {
             &localfile_config.data_paths, min_number_of_available_disks);
 
         LocalFileStore {
-            local_disks: local_disk_instances,
+            local_disks,
             min_number_of_available_disks,
             runtime_manager,
             partition_handles: DDashMap::default(),
@@ -222,7 +218,7 @@ impl LocalFileStore {
         Ok(available >= self.min_number_of_available_disks)
     }
 
-    fn select_disk(&self, uid: &PartitionUId) -> Result<LocalDiskDelegator, WorkerError> {
+    fn select_disk(&self, uid: &PartitionUId) -> Result<LocalDisk, WorkerError> {
         let hash_value = PartitionUId::get_hash(uid);
 
         let mut candidates = vec![];
@@ -1076,6 +1072,7 @@ mod test {
                 max_concurrency: 1,
                 max_attempts: 3,
                 retry_interval_ms: 10,
+                ..Default::default()
             });
             let remote = Arc::new(remote);
             let store = LocalFileStore::from(config, runtime.clone());

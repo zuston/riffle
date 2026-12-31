@@ -24,7 +24,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use std::sync::Arc;
 
-pub mod delegator;
 mod io_layer_await_tree;
 mod io_layer_metrics;
 pub mod io_layer_read_ahead;
@@ -32,6 +31,7 @@ mod io_layer_retry;
 pub mod io_layer_throttle;
 mod io_layer_timeout;
 pub mod layers;
+pub mod local_disk;
 pub mod options;
 pub(super) mod partition_file;
 pub(super) mod partition_file_spill;
