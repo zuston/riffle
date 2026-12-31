@@ -150,6 +150,10 @@ pub struct KerberosSecurityConfig {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FileSpillOptions {
+    /// Upload files as soon as they reach single_partition_file_size_threshold.
+    pub spill_on_file_size: bool,
+    /// Reclaim space on disks above the high watermark until below the low watermark.
+    pub spill_on_disk_pressure: bool,
     pub max_concurrency: usize,
     pub max_attempts: usize,
     pub retry_interval_ms: u64,
@@ -158,6 +162,8 @@ pub struct FileSpillOptions {
 impl Default for FileSpillOptions {
     fn default() -> Self {
         Self {
+            spill_on_file_size: true,
+            spill_on_disk_pressure: false,
             max_concurrency: 4,
             max_attempts: 3,
             retry_interval_ms: 1000,
@@ -169,7 +175,7 @@ impl Default for FileSpillOptions {
 pub struct LocalfileStoreConfig {
     pub data_paths: Vec<String>,
     pub min_number_of_available_disks: Option<i32>,
-    /// Once a file reaches this size, the next batch starts a new file. Omit for one file per partition.
+    /// Rotate at this size even when uploads are disabled. Disk pressure can also force rotation.
     pub single_partition_file_size_threshold: Option<ByteSize>,
     /// Upload rotated files to the remote store. Omit to keep them on local disk.
     pub async_spill: Option<FileSpillOptions>,
