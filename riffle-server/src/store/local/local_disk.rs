@@ -73,6 +73,7 @@ struct Inner {
     high_watermark: f32,
     low_watermark: f32,
 
+    // for localfile -> remote storage spill
     spill_watermarks: SpillWatermarks,
     in_flight_spill_bytes: AtomicU64,
 

@@ -38,6 +38,10 @@ pub(super) mod partition_file_spill;
 pub mod read_options;
 pub mod sync_io;
 
+/// dedicated async spill tests
+#[cfg(test)]
+mod partition_file_spill_test;
+
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 pub mod uring_io;
 
