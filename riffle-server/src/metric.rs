@@ -458,11 +458,58 @@ pub static TOTAL_LOCALFILE_USED: Lazy<IntCounter> = Lazy::new(|| {
 pub static TOTAL_LOCALFILE_SPILLS: Lazy<IntCounterVec> = Lazy::new(|| {
     prometheus::register_int_counter_vec_with_registry!(
         "total_localfile_spills",
-        "Local partition file uploads by final result",
-        &["result"],
+        "Local partition file uploads by trigger and final result",
+        &["trigger", "result"],
         REGISTRY
     )
     .expect("metric should be created")
+});
+
+pub static LOCALFILE_SPILL_FILE_SIZE_BYTES: Lazy<HistogramVec> = Lazy::new(|| {
+    let opts = histogram_opts!(
+        "localfile_spill_file_size_bytes",
+        "Committed data bytes per local partition file at final upload outcome",
+        prometheus::exponential_buckets(1024.0, 2.0, 28).unwrap()
+    );
+    register_histogram_vec_with_registry!(opts, &["trigger", "result"], REGISTRY).unwrap()
+});
+
+pub static LOCALFILE_SPILL_UPLOAD_BYTES_PER_SECOND: Lazy<HistogramVec> = Lazy::new(|| {
+    let opts = histogram_opts!(
+        "localfile_spill_upload_bytes_per_second",
+        "Data bytes per second during the successful remote write of a local partition file",
+        prometheus::exponential_buckets(1024.0, 2.0, 25).unwrap()
+    );
+    register_histogram_vec_with_registry!(opts, &["trigger"], REGISTRY).unwrap()
+});
+
+pub static LOCALFILE_SPILL_QUEUE_WAIT_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    let opts = histogram_opts!(
+        "localfile_spill_queue_wait_seconds",
+        "Seconds from enqueue until a worker starts processing a local partition file",
+        Vec::from(DEFAULT_BUCKETS)
+    );
+    register_histogram_vec_with_registry!(opts, &["trigger"], REGISTRY).unwrap()
+});
+
+pub static GAUGE_LOCALFILE_SPILL_IN_FLIGHT_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    prometheus::register_int_gauge_vec_with_registry!(
+        "localfile_spill_in_flight_bytes",
+        "Local partition data bytes reserved from enqueue through local cleanup",
+        &["root", "trigger"],
+        REGISTRY
+    )
+    .unwrap()
+});
+
+pub static GAUGE_LOCALFILE_SPILL_IN_FLIGHT_FILES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    prometheus::register_int_gauge_vec_with_registry!(
+        "localfile_spill_in_flight_files",
+        "Local partition files in flight from enqueue through local cleanup",
+        &["root", "trigger"],
+        REGISTRY
+    )
+    .unwrap()
 });
 
 pub static TOTAL_HDFS_USED: Lazy<IntCounter> = Lazy::new(|| {
