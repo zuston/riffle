@@ -120,6 +120,20 @@ impl PartitionFile {
         Ok(())
     }
 
+    pub fn is_spillable(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.is_active() && self.file_stats().get_data_len() > 0
+    }
+
+    pub fn mark_readonly(&self) -> bool {
+        let mut state = self.inner.state.lock();
+        if *state != FileState::Active {
+            return false;
+        }
+        *state = FileState::ReadOnly;
+        true
+    }
+
     /// Claim a read-only file once for the entire upload, including retries.
     pub fn mark_upload(&self) -> bool {
         let mut state = self.inner.state.lock();
@@ -266,6 +280,14 @@ impl PartitionFiles {
             .filter(|file| file.is_readable())
             .cloned()
             .collect())
+    }
+
+    pub fn get_spillable_file(&self) -> Option<PartitionFile> {
+        self.files
+            .read()
+            .last()
+            .filter(|file| file.is_spillable())
+            .cloned()
     }
 
     pub fn total_size(&self) -> u64 {

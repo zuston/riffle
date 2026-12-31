@@ -73,6 +73,9 @@ struct Inner {
     high_watermark: f32,
     low_watermark: f32,
 
+    // for localfile -> remote storage
+    in_flight_spill_bytes: AtomicU64,
+
     healthy_check_interval_sec: u64,
 
     // only for the test case
@@ -155,6 +158,7 @@ impl LocalDisk {
                 is_operation_normal: Arc::new(AtomicBool::new(true)),
                 high_watermark,
                 low_watermark,
+                in_flight_spill_bytes: AtomicU64::new(0),
                 healthy_check_interval_sec: config.disk_healthy_check_interval_sec,
                 capacity_ref: Default::default(),
                 available_ref: Default::default(),
@@ -290,6 +294,33 @@ impl LocalDisk {
             root: self.root(),
             used_ratio,
         })
+    }
+
+    pub fn inc_in_flight_spill_bytes(&self, bytes: u64) {
+        self.inner
+            .in_flight_spill_bytes
+            .update(SeqCst, SeqCst, |current| current.saturating_add(bytes));
+    }
+
+    pub fn dec_in_flight_spill_bytes(&self, bytes: u64) {
+        self.inner
+            .in_flight_spill_bytes
+            .update(SeqCst, SeqCst, |current| current.saturating_sub(bytes));
+    }
+
+    /// Additional bytes to reclaim after accounting for spills already in flight.
+    pub fn bytes_to_reclaim(&self) -> Result<u64> {
+        if self.is_space_enough()? {
+            return Ok(0);
+        }
+
+        let capacity = self.get_disk_capacity()?;
+        let used = capacity.saturating_sub(self.get_disk_available()?);
+        // capacity_check resumes writes only strictly below the low watermark.
+        let low_watermark = (capacity as f64 * self.inner.low_watermark as f64).ceil() as u64;
+        let target_used = low_watermark.saturating_sub(1);
+        let in_flight = self.inner.in_flight_spill_bytes.load(SeqCst);
+        Ok(used.saturating_sub(target_used).saturating_sub(in_flight))
     }
 
     async fn capacity_check(&self) -> Result<bool> {

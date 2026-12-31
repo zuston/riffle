@@ -30,8 +30,28 @@ pub trait FileSpillHandler: Send + Sync {
 
 pub type FileSpillManagerRef = Arc<FileSpillManager>;
 
+/// Keep the same byte reservation from enqueue through retries and local cleanup.
+struct FileSpillTask {
+    file: PartitionFile,
+    bytes: u64,
+}
+
+impl From<PartitionFile> for FileSpillTask {
+    fn from(f: PartitionFile) -> Self {
+        let bytes = f.file_stats().get_data_len();
+        f.io().inc_in_flight_spill_bytes(bytes);
+        Self { file: f, bytes }
+    }
+}
+
+impl Drop for FileSpillTask {
+    fn drop(&mut self) {
+        self.file.io().dec_in_flight_spill_bytes(self.bytes);
+    }
+}
+
 pub struct FileSpillManager {
-    sender: Sender<PartitionFile>,
+    sender: Sender<FileSpillTask>,
 }
 
 impl FileSpillManager {
@@ -46,7 +66,7 @@ impl FileSpillManager {
         );
         ensure!(options.max_attempts > 0, "max_attempts must be positive");
 
-        let (sender, receiver) = async_channel::unbounded::<PartitionFile>();
+        let (sender, receiver) = async_channel::unbounded::<FileSpillTask>();
         // Each worker runs one upload at a time. Only the spiller owns the sender,
         // so dropping the last handle lets workers drain the queue and exit.
         for id in 0..options.max_concurrency {
@@ -55,13 +75,14 @@ impl FileSpillManager {
             runtime_manager
                 .remote_store_write_runtime
                 .spawn_with_await_tree(&format!("partition-file-spiller-{id}"), async move {
-                    while let Ok(file) = receiver.recv().await {
+                    while let Ok(spill) = receiver.recv().await {
+                        let file = &spill.file;
                         if !file.mark_upload() {
                             continue;
                         }
                         let result =
-                            Self::upload_with_retry(&file, &options, handler.as_ref()).await;
-                        if let Err(err) = handler.on_complete(&file, result).await {
+                            Self::upload_with_retry(file, &options, handler.as_ref()).await;
+                        if let Err(err) = handler.on_complete(file, result).await {
                             error!("Failed to complete spill of {:?}: {err:#}", file.to_paths());
                         }
                     }
@@ -72,7 +93,10 @@ impl FileSpillManager {
 
     /// Never block a local writer. A full or closed queue returns the file to the caller.
     pub fn add(&self, file: PartitionFile) -> Result<(), TrySendError<PartitionFile>> {
-        self.sender.try_send(file)
+        self.sender.try_send(file.into()).map_err(|err| match err {
+            TrySendError::Full(spill) => TrySendError::Full(spill.file.clone()),
+            TrySendError::Closed(spill) => TrySendError::Closed(spill.file.clone()),
+        })
     }
 
     async fn upload_with_retry(

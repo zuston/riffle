@@ -124,12 +124,9 @@ impl LocalFileStore {
     }
 
     pub(super) fn spill_options(&self) -> Option<FileSpillOptions> {
-        let options = self.conf.async_spill?;
-        if self.conf.single_partition_file_size_threshold.is_none() {
-            warn!("Local async spill disabled, requires single_partition_file_size_threshold");
-            return None;
-        }
-        Some(options)
+        self.conf
+            .async_spill
+            .filter(|options| options.spill_on_file_size || options.spill_on_disk_pressure)
     }
 
     pub(super) fn set_spill_manager(&self, manager: FileSpillManagerRef) -> Result<()> {
@@ -138,7 +135,23 @@ impl LocalFileStore {
             .map_err(|_| anyhow!("Local file spill manager already initialized"))
     }
 
-    pub fn from(localfile_config: LocalfileStoreConfig, runtime_manager: RuntimeManager) -> Self {
+    pub fn from(
+        mut localfile_config: LocalfileStoreConfig,
+        runtime_manager: RuntimeManager,
+    ) -> Self {
+        if let Some(options) = localfile_config.async_spill {
+            if options.spill_on_file_size {
+                assert!(
+                    localfile_config
+                        .single_partition_file_size_threshold
+                        .is_some(),
+                    "spill_on_file_size requires single_partition_file_size_threshold"
+                );
+            } else {
+                localfile_config.single_partition_file_size_threshold = None;
+            }
+        }
+
         let mut local_disks = vec![];
         for path in &localfile_config.data_paths {
             GAUGE_LOCALFILE_SPILL_PARTITION_LOCK_WAITING_NUMBER.with_label_values(&[path]);
