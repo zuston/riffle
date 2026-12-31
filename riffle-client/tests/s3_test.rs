@@ -138,6 +138,7 @@ async fn start_cluster(local_path: String, mode: SpillMode) -> Result<(Coordinat
         root: format!("s3://{BUCKET}/shuffle"),
         max_concurrency: 2,
         io_timeout_sec: 5,
+        multipart_upload: Default::default(),
     });
     config.hybrid_store.memory_single_buffer_max_spill_size = Some(format!("{SPILL_BYTES}B"));
     match mode {
