@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use futures::{stream, StreamExt};
-use log::error;
+use log::{error, warn};
 use opendal::layers::TimeoutLayer;
 use opendal::{services, Buffer, Operator};
 use url::Url;
@@ -22,7 +22,7 @@ use crate::app_manager::request_context::{
     RegisterAppContext, ReleaseTicketContext, WritingViewContext,
 };
 use crate::app_manager::SHUFFLE_SERVER_ID;
-use crate::config::{ObjectStoreConfig, StorageType};
+use crate::config::{MultipartUploadOptions, ObjectStoreConfig, StorageType};
 use crate::ddashmap::DDashMap;
 use crate::error::WorkerError;
 use crate::grpc::protobuf::uniffle::RemoteFile;
@@ -31,9 +31,6 @@ use crate::store::spill::hierarchy_event_bus::MAX_CONCURRENCY;
 
 type ShuffleId = i32;
 type PartitionId = i32;
-
-const MULTIPART_CHUNK_SIZE: usize = 8 * 1024 * 1024;
-const MULTIPART_CONCURRENCY: usize = 2;
 
 #[derive(Debug)]
 pub struct ObjectUri {
@@ -108,7 +105,7 @@ pub struct ObjectStore {
     worker_id: String,
     next_id: AtomicU64,
     max_concurrency: usize,
-    multipart_chunk_size: Option<usize>,
+    multipart_upload: MultipartUploadOptions,
     catalogs: DDashMap<ApplicationId, RemoteFileCatalog>,
 }
 
@@ -127,12 +124,27 @@ impl ObjectStore {
             .expect("Invalid object storage root");
         let timeout = Duration::from_secs(conf.io_timeout_sec);
         let operator = create(&uri, timeout).expect("Failed to initialize object storage");
-        // OpenDAL 0.53.3 leaves the GCS root unescaped when initiating multipart
-        // uploads. Keep single-request writes for prefixes that need escaping.
-        let multipart_chunk_size = match uri.backend {
-            StorageType::GCS if opendal::raw::percent_encode_path(&uri.root) != uri.root => None,
-            _ => Some(MULTIPART_CHUNK_SIZE),
-        };
+        let mut multipart_upload = conf.multipart_upload;
+        if multipart_upload.enabled {
+            let caps = operator.info().full_capability();
+            let min = caps.write_multi_min_size.unwrap_or(1) as u64;
+            let max = caps.write_multi_max_size.unwrap_or(usize::MAX) as u64;
+            assert!(
+                (min..=max).contains(&multipart_upload.chunk_size.as_u64()),
+                "multipart_upload.chunk_size must be between {min} and {max} bytes"
+            );
+            assert!(
+                multipart_upload.concurrency > 0,
+                "multipart_upload.concurrency must be positive"
+            );
+            // OpenDAL 0.53.3 leaves the GCS root unescaped on multipart initiation.
+            if uri.backend == StorageType::GCS
+                && opendal::raw::percent_encode_path(&uri.root) != uri.root
+            {
+                warn!("Disabling multipart uploads because the GCS root requires URL escaping");
+                multipart_upload.enabled = false;
+            }
+        }
         Self {
             backend: uri.backend,
             operator,
@@ -142,7 +154,7 @@ impl ObjectStore {
                 .clone(),
             next_id: AtomicU64::new(0),
             max_concurrency: conf.max_concurrency.clamp(1, MAX_CONCURRENCY),
-            multipart_chunk_size,
+            multipart_upload,
             catalogs: Default::default(),
         }
     }
@@ -153,16 +165,18 @@ impl ObjectStore {
     }
 
     async fn upload(&self, path: &str, body: Buffer) -> opendal::Result<()> {
-        let Some(chunk_size) = self.multipart_chunk_size.filter(|&size| body.len() > size) else {
+        let chunk_size = self.multipart_upload.chunk_size.as_u64() as usize;
+        if !self.multipart_upload.enabled || body.len() <= chunk_size {
             self.operator.write(path, body).await?;
             return Ok(());
-        };
+        }
 
+        let parts = body.len().div_ceil(chunk_size);
         let mut writer = self
             .operator
             .writer_with(path)
             .chunk(chunk_size)
-            .concurrent(MULTIPART_CONCURRENCY)
+            .concurrent(self.multipart_upload.concurrency.min(parts))
             .await?;
 
         let upload = async {
@@ -398,6 +412,7 @@ mod tests {
             root: root.to_owned(),
             max_concurrency: 2,
             io_timeout_sec: 120,
+            multipart_upload: Default::default(),
         };
         // Keep the URI parsing and OpenDAL root normalization independent of cloud credentials.
         let store = ObjectStore::build(conf, |uri, _| {
