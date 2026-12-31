@@ -117,7 +117,7 @@ impl HierarchyEventBus<SpillMessage> {
                     .unwrap(),
                 _ => StaticConfRef::new(
                     runtime_manager
-                        .hdfs_write_runtime
+                        .remote_store_write_runtime
                         .max_blocking_threads_num(),
                 )
                 .into(),
@@ -125,7 +125,7 @@ impl HierarchyEventBus<SpillMessage> {
             (HDFS, "Hierarchy-Child-hdfs", hdfs_concurrency)
         };
         let child_remote = EventBus::new(
-            &runtime_manager.hdfs_write_runtime,
+            &runtime_manager.remote_store_write_runtime,
             name.to_string(),
             concurrency,
         );
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(1, localfile_bus.concurrency_limit());
         assert_eq!(
             runtime_manager
-                .hdfs_write_runtime
+                .remote_store_write_runtime
                 .max_blocking_threads_num(),
             hdfs_bus.concurrency_limit()
         );

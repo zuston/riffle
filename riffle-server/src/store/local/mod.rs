@@ -34,6 +34,7 @@ mod io_layer_timeout;
 pub mod layers;
 pub mod options;
 pub(super) mod partition_file;
+pub(super) mod partition_file_spill;
 pub mod read_options;
 pub mod sync_io;
 

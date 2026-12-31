@@ -64,6 +64,7 @@ use crate::app_manager::partition_identifier::PartitionUId;
 use crate::app_manager::AppManagerRef;
 use crate::config_reconfigure::ReconfigurableConfManager;
 use crate::runtime::manager::RuntimeManager;
+use crate::store::local::partition_file_spill::{FileSpillManager, LocalSpillHandler};
 use crate::store::local::LocalfileStoreStat;
 use crate::store::mem::buffer::configured_buffer::ConfiguredMemoryBuffer;
 use crate::store::mem::buffer::default_buffer::DefaultMemoryBuffer;
@@ -168,12 +169,6 @@ impl HybridStore {
             }
         }
 
-        if StorageType::contains_localfile(&store_type) {
-            let localfile_store =
-                LocalFileStore::from(config.localfile_store.unwrap(), runtime_manager.clone());
-            persistent_stores.push_front(Arc::new(localfile_store));
-        }
-
         if StorageType::contains_hdfs(&store_type) {
             #[cfg(not(feature = "hdfs"))]
             panic!("The binary is not compiled with feature of hdfs! So the storage type can't involve hdfs.");
@@ -182,6 +177,12 @@ impl HybridStore {
             let hdfs_store = HdfsStore::from(config.hdfs_store.unwrap(), &runtime_manager);
             #[cfg(feature = "hdfs")]
             persistent_stores.push_back(Arc::new(hdfs_store));
+        }
+
+        if StorageType::contains_localfile(&store_type) {
+            let localfile_store =
+                LocalFileStore::from(config.localfile_store.unwrap(), runtime_manager.clone());
+            persistent_stores.push_front(Arc::new(localfile_store));
         }
 
         let hybrid_conf = config.hybrid_store;
@@ -286,8 +287,33 @@ impl HybridStore {
         false
     }
 
-    pub fn with_app_manager(&self, app_manager_ref: &AppManagerRef) {
-        let _ = self.app_manager.set(app_manager_ref.clone());
+    pub fn with_app_manager(&self, app_manager: &AppManagerRef) -> Result<()> {
+        self.app_manager.get_or_try_init(|| -> Result<_> {
+            self.init_localfile_spill(app_manager)?;
+            Ok(app_manager.clone())
+        })?;
+        Ok(())
+    }
+
+    fn init_localfile_spill(&self, app_manager: &AppManagerRef) -> Result<()> {
+        let Some(local) = self.localfile_store() else {
+            return Ok(());
+        };
+        let Some(options) = local.spill_options() else {
+            return Ok(());
+        };
+        let Some(remote) = &self.cold_store else {
+            warn!("Local async spill disabled, requires a remote store");
+            return Ok(());
+        };
+
+        let apps = Arc::downgrade(app_manager);
+        let handler = Arc::new(LocalSpillHandler::new(
+            remote.clone(),
+            Box::new(move |id| Some(apps.upgrade()?.get_app(id)?.stats())),
+        ));
+        let manager = FileSpillManager::new(&self.runtime_manager, options, handler)?;
+        local.set_spill_manager(manager)
     }
 
     pub async fn flush_storage_for_buffer(
@@ -459,13 +485,15 @@ impl HybridStore {
         self.hot_store.memory_snapshot()
     }
 
+    fn localfile_store(&self) -> Option<&LocalFileStore> {
+        self.warm_store.as_ref()?.as_any().downcast_ref()
+    }
+
     pub fn localfile_stat(&self) -> Result<LocalfileStoreStat> {
-        if let Some(warm) = self.warm_store.as_ref() {
-            if let Some(localfile) = warm.as_any().downcast_ref::<LocalFileStore>() {
-                return localfile.stat();
-            }
+        match self.localfile_store() {
+            Some(local) => local.stat(),
+            None => Ok(Default::default()),
         }
-        Ok(Default::default())
     }
 
     #[cfg(any(feature = "gcs", feature = "s3"))]
@@ -789,6 +817,8 @@ impl Store for HybridStore {
     }
 
     async fn purge(&self, ctx: &PurgeDataContext) -> Result<()> {
+        // TODO: Coordinate app and shuffle purge with queued and in-flight memory and local
+        // file spills so late completions cannot recreate purged data or deduct usage twice.
         let app_id = &ctx.get_app_id();
         self.hot_store.purge(ctx).await?;
         info!("Removed data of app:[{}] in hot store", app_id);

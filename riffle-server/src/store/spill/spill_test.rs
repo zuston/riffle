@@ -3,11 +3,12 @@ pub mod tests {
     use crate::app_manager::app::App;
     use crate::app_manager::application_identifier::ApplicationId;
     use crate::app_manager::partition_identifier::PartitionUId;
+    use crate::app_manager::purge_event::PurgeReason;
     use crate::app_manager::request_context::{WritingData, WritingViewContext};
     use crate::app_manager::test::mock_writing_context;
     use crate::app_manager::AppManager;
     use crate::config::StorageType::{HDFS, LOCALFILE};
-    use crate::config::{Config, StorageType};
+    use crate::config::{Config, FileSpillOptions, RuntimeConfig, StorageType};
     use crate::config_reconfigure::ReconfigurableConfManager;
     use crate::error::WorkerError;
     use crate::metric::{
@@ -66,6 +67,57 @@ pub mod tests {
     fn test_enum_display() {
         let store_type = StorageType::HDFS;
         assert_eq!("HDFS", format!("{:?}", store_type));
+    }
+
+    pub(crate) fn local_spill_runtime() -> RuntimeManager {
+        RuntimeManager::from(RuntimeConfig {
+            read_thread_num: 1,
+            localfile_write_thread_num: 1,
+            remote_store_thread_num: 1,
+            http_thread_num: 1,
+            default_thread_num: 1,
+            dispatch_thread_num: 1,
+            read_ahead_thread_number: 1,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_localfile_spill_uses_worker_app_manager() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config =
+            Config::create_mem_localfile_config(0, "1M".into(), dir.path().display().to_string());
+        let local = config.localfile_store.as_mut().unwrap();
+        local.single_partition_file_size_threshold = Some(bytesize::ByteSize::b(4));
+        local.async_spill = Some(FileSpillOptions::default());
+        let reconf = ReconfigurableConfManager::new(&config, None)?;
+        let runtime = local_spill_runtime();
+        let mut store = HybridStore::from(config.clone(), runtime.clone(), &reconf);
+        let remote = Arc::new(MockStore::new(
+            HDFS,
+            &Arc::new(AtomicBool::new(true)),
+            None,
+            None,
+        ));
+        store.cold_store = Some(remote.clone());
+        let store = Arc::new(store);
+        let apps = AppManager::get_ref(runtime, config, &store, &reconf);
+        store.with_app_manager(&apps)?;
+        store.with_app_manager(&apps)?; // Rebinding the same manager must not restart workers.
+
+        let id = ApplicationId::from("local-spill-worker");
+        apps.register(id.to_string(), 1, Default::default())?;
+        let stats = apps.get_app(&id).unwrap().stats();
+        let write = mock_writing_context(&id, 1, 0, 1, 4, stats.clone());
+        store.warm_store.as_ref().unwrap().insert(write).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stats.snapshot().localfile_bytes != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(remote.inner.insert_ops.load(SeqCst), 1);
+        apps.purge(&PurgeReason::APP_LEVEL_EXPLICIT_UNREGISTER(id))
+            .await
     }
 
     pub fn create_multi_level_config(
@@ -204,7 +256,7 @@ pub mod tests {
         let store = create_hybrid_store(&config, &warm, None, &reconf_manager);
         let runtime = store.runtime_manager.clone();
         let app_manager_ref = AppManager::get_ref(runtime, config, &store, &reconf_manager);
-        store.with_app_manager(&app_manager_ref);
+        store.with_app_manager(&app_manager_ref)?;
 
         // case1: the app don't exist in the app manager, so the spill will fail.
         let app_id = ApplicationId::mock();
@@ -336,7 +388,7 @@ pub mod tests {
             .get_app(&application_id)
             .unwrap()
             .mark_huge_partition(&PartitionUId::new(&application_id, shuffle_id, partition));
-        store.with_app_manager(&app_manager);
+        store.with_app_manager(&app_manager)?;
 
         store.hot_store.inc_used(9);
         let ctx = mock_writing_context(
@@ -513,7 +565,7 @@ pub mod tests {
             &store,
             &reconf_manager,
         );
-        store.with_app_manager(&app_manager);
+        store.with_app_manager(&app_manager)?;
 
         let app_id = ApplicationId::mock();
         let shuffle_id = 1;
@@ -690,7 +742,7 @@ pub mod tests {
         let store = create_hybrid_store(&config, &warm, Some(&cold), &reconf_manager);
         let runtime = store.runtime_manager.clone();
         let app_manager_ref = AppManager::get_ref(runtime, config, &store, &reconf_manager);
-        store.with_app_manager(&app_manager_ref);
+        store.with_app_manager(&app_manager_ref)?;
 
         let app_id = ApplicationId::mock();
         let shuffle_id = 1;
@@ -803,8 +855,8 @@ pub mod mock {
             todo!()
         }
 
-        async fn purge(&self, ctx: &PurgeDataContext) -> anyhow::Result<()> {
-            todo!()
+        async fn purge(&self, _ctx: &PurgeDataContext) -> anyhow::Result<()> {
+            Ok(())
         }
 
         async fn check_health(&self) -> anyhow::Result<bool> {
