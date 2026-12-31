@@ -867,7 +867,7 @@ impl Store for LocalFileStore {
 #[cfg(test)]
 mod test {
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -881,6 +881,7 @@ mod test {
     use crate::app_manager::application_identifier::ApplicationId;
     use crate::app_manager::partition_identifier::PartitionUId;
     use crate::app_manager::purge_event::PurgeReason;
+    use crate::app_manager::test::mock_writing_context;
     use crate::config::{FileSpillOptions, LocalfileStoreConfig, StorageType, UrpcNetEngine};
     use crate::error::WorkerError;
     use crate::metric::{
@@ -1187,6 +1188,20 @@ mod test {
 
     impl AsyncSpillTest {
         fn new(app_id: &str, remote: MockStore) -> anyhow::Result<Self> {
+            let options = FileSpillOptions {
+                max_concurrency: 1,
+                max_attempts: 3,
+                retry_interval_ms: 10,
+                ..Default::default()
+            };
+            Self::with_options(app_id, remote, options)
+        }
+
+        fn with_options(
+            app_id: &str,
+            remote: MockStore,
+            options: FileSpillOptions,
+        ) -> anyhow::Result<Self> {
             let runtime = local_spill_runtime();
             let app_id = ApplicationId::from(app_id);
             let uid = PartitionUId::new(&app_id, 3, 7);
@@ -1195,12 +1210,7 @@ mod test {
             let dir = tempfile::tempdir()?;
             let mut config = LocalfileStoreConfig::new(vec![dir.path().display().to_string()]);
             config.single_partition_file_size_threshold = Some(ByteSize::b(4));
-            config.async_spill = Some(FileSpillOptions {
-                max_concurrency: 1,
-                max_attempts: 3,
-                retry_interval_ms: 10,
-                ..Default::default()
-            });
+            config.async_spill = Some(options);
             let remote = Arc::new(remote);
             let store = LocalFileStore::from(config, runtime.clone());
             let app_stats = stats.clone();
@@ -1326,6 +1336,73 @@ mod test {
             test.shutdown().await?;
             assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 1);
             test.assert_local(&[(1, b"cc")]).await?;
+            test.purge().await
+        })
+    }
+
+    #[test]
+    fn disk_pressure_spills_largest_partition_first() -> anyhow::Result<()> {
+        let blocked = Arc::new(AtomicBool::new(true));
+        let remote = MockStore::new(
+            StorageType::HDFS,
+            &Arc::new(AtomicBool::new(true)),
+            None,
+            Some(blocked.clone()),
+        );
+        let options = FileSpillOptions {
+            spill_on_file_size: false,
+            spill_on_disk_pressure: true,
+            disk_spill_high_watermark_ratio: Some(0.75),
+            disk_spill_low_watermark_ratio: Some(0.65),
+            ..Default::default()
+        };
+        let mut test = AsyncSpillTest::with_options("disk-pressure", remote, options)?;
+        let disk = test.store.local_disks[0].clone();
+        let available = Arc::new(AtomicU64::new(25));
+        disk.with_capacity(Arc::new(AtomicU64::new(100)));
+        disk.with_available(available.clone());
+
+        let runtime = test.store.runtime_manager.clone();
+        runtime.wait(async {
+            test.write(1, b"abc").await?;
+            let large = mock_writing_context(
+                &test.uid.app_id,
+                test.uid.shuffle_id,
+                test.uid.partition_id + 1,
+                1,
+                12,
+                test.stats.clone(),
+            );
+            let large_uid = large.uid.clone();
+            test.store.insert(large).await?;
+            let file = test
+                .store
+                .partition_handles
+                .get(&large_uid)
+                .unwrap()
+                .files
+                .get_readable_file(0)?;
+            assert!(file.is_active());
+            assert_eq!(disk.bytes_to_reclaim()?, 0);
+
+            // At 76 bytes used, the 12-byte file alone takes usage below 65.
+            available.store(24, SeqCst);
+            wait_for_spill(|| test.remote.inner.insert_ops.load(SeqCst) > 0).await?;
+            assert_eq!(disk.bytes_to_reclaim()?, 0);
+            assert_eq!(test.stats.snapshot().localfile_bytes, 15);
+
+            // Let usage recover before the upload releases its reservation.
+            available.store(36, SeqCst);
+            blocked.store(false, SeqCst);
+            test.shutdown().await?;
+            assert_eq!(test.remote.inner.insert_ops.load(SeqCst), 1);
+            assert!(file.is_uploaded());
+            test.assert_local(&[(0, b"abc")]).await?;
+
+            available.store(24, SeqCst);
+            assert_eq!(disk.bytes_to_reclaim()?, 12);
+            available.store(27, SeqCst);
+            assert_eq!(disk.bytes_to_reclaim()?, 0);
             test.purge().await
         })
     }
