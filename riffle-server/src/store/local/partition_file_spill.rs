@@ -6,6 +6,12 @@ use crate::app_manager::application_identifier::ApplicationId;
 use crate::app_manager::request_context::{WritingData, WritingViewContext};
 use crate::config::FileSpillOptions;
 use crate::error::WorkerError;
+use crate::metric::{
+    GAUGE_LOCALFILE_SPILL_IN_FLIGHT_BYTES, GAUGE_LOCALFILE_SPILL_IN_FLIGHT_FILES,
+    GAUGE_LOCAL_DISK_SERVICE_USED, LOCALFILE_SPILL_FILE_SIZE_BYTES,
+    LOCALFILE_SPILL_QUEUE_WAIT_SECONDS, LOCALFILE_SPILL_UPLOAD_BYTES_PER_SECOND,
+    TOTAL_LOCALFILE_SPILLS,
+};
 use crate::runtime::manager::RuntimeManager;
 use crate::store::hybrid::PersistentStore;
 use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
@@ -15,13 +21,29 @@ use async_channel::{Sender, TrySendError};
 use async_trait::async_trait;
 use bytes::Bytes;
 use log::{error, warn};
+use prometheus::IntGauge;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub enum SpillTrigger {
+    FileSize,
+    DiskPressure,
+}
+
+impl SpillTrigger {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FileSize => "file_size",
+            Self::DiskPressure => "disk_pressure",
+        }
+    }
+}
 
 #[async_trait]
 pub trait FileSpillHandler: Send + Sync {
-    /// Perform one upload attempt. The spiller manages retries.
-    async fn upload(&self, file: &PartitionFile) -> Result<()>;
+    /// Perform one attempt and return the time spent writing to remote storage.
+    async fn upload(&self, file: &PartitionFile) -> Result<Duration>;
 
     /// Call `PartitionFile::complete_upload` before applying side effects.
     /// Errors here never retry the upload.
@@ -34,19 +56,57 @@ pub type FileSpillManagerRef = Arc<FileSpillManager>;
 struct FileSpillTask {
     file: PartitionFile,
     bytes: u64,
+
+    trigger: SpillTrigger,
+    enqueued_at: Instant,
+
+    in_flight_bytes: IntGauge,
+    in_flight_files: IntGauge,
 }
 
-impl From<PartitionFile> for FileSpillTask {
-    fn from(f: PartitionFile) -> Self {
-        let bytes = f.file_stats().get_data_len();
-        f.io().inc_in_flight_spill_bytes(bytes);
-        Self { file: f, bytes }
+impl FileSpillTask {
+    fn new(file: PartitionFile, trigger: SpillTrigger) -> Self {
+        let bytes = file.file_stats().get_data_len();
+        let root = file.io().root();
+        let labels = [root.as_str(), trigger.as_str()];
+        let in_flight_bytes = GAUGE_LOCALFILE_SPILL_IN_FLIGHT_BYTES.with_label_values(&labels);
+        let in_flight_files = GAUGE_LOCALFILE_SPILL_IN_FLIGHT_FILES.with_label_values(&labels);
+        file.io().inc_in_flight_spill_bytes(bytes);
+        in_flight_bytes.add(bytes as i64);
+        in_flight_files.inc();
+        Self {
+            file,
+            trigger,
+            enqueued_at: Instant::now(),
+            bytes,
+            in_flight_bytes,
+            in_flight_files,
+        }
+    }
+
+    fn record_metrics(&self, result: &Result<Duration>) {
+        let trigger = self.trigger.as_str();
+        let outcome = if result.is_ok() { "success" } else { "failed" };
+        let labels = [trigger, outcome];
+        TOTAL_LOCALFILE_SPILLS.with_label_values(&labels).inc();
+        LOCALFILE_SPILL_FILE_SIZE_BYTES
+            .with_label_values(&labels)
+            .observe(self.bytes as f64);
+        if let Ok(elapsed) = result {
+            if !elapsed.is_zero() {
+                LOCALFILE_SPILL_UPLOAD_BYTES_PER_SECOND
+                    .with_label_values(&[trigger])
+                    .observe(self.bytes as f64 / elapsed.as_secs_f64());
+            }
+        }
     }
 }
 
 impl Drop for FileSpillTask {
     fn drop(&mut self) {
         self.file.io().dec_in_flight_spill_bytes(self.bytes);
+        self.in_flight_bytes.sub(self.bytes as i64);
+        self.in_flight_files.dec();
     }
 }
 
@@ -67,8 +127,6 @@ impl FileSpillManager {
         ensure!(options.max_attempts > 0, "max_attempts must be positive");
 
         let (sender, receiver) = async_channel::unbounded::<FileSpillTask>();
-        // Each worker runs one upload at a time. Only the spiller owns the sender,
-        // so dropping the last handle lets workers drain the queue and exit.
         for id in 0..options.max_concurrency {
             let receiver = receiver.clone();
             let handler = Arc::clone(&handler);
@@ -80,9 +138,19 @@ impl FileSpillManager {
                         if !file.mark_upload() {
                             continue;
                         }
+
+                        // record the queue waiting time
+                        let queue_wait = spill.enqueued_at.elapsed();
+                        LOCALFILE_SPILL_QUEUE_WAIT_SECONDS
+                            .with_label_values(&[spill.trigger.as_str()])
+                            .observe(queue_wait.as_secs_f64());
+
                         let result =
                             Self::upload_with_retry(file, &options, handler.as_ref()).await;
-                        if let Err(err) = handler.on_complete(file, result).await {
+                        // record the uploading metrics
+                        spill.record_metrics(&result);
+
+                        if let Err(err) = handler.on_complete(file, result.map(|_| ())).await {
                             error!("Failed to complete spill of {:?}: {err:#}", file.to_paths());
                         }
                     }
@@ -92,8 +160,13 @@ impl FileSpillManager {
     }
 
     /// Never block a local writer. A full or closed queue returns the file to the caller.
-    pub fn add(&self, file: PartitionFile) -> Result<(), TrySendError<PartitionFile>> {
-        self.sender.try_send(file.into()).map_err(|err| match err {
+    pub fn add(
+        &self,
+        file: PartitionFile,
+        trigger: SpillTrigger,
+    ) -> Result<(), TrySendError<PartitionFile>> {
+        let task = FileSpillTask::new(file, trigger);
+        self.sender.try_send(task).map_err(|err| match err {
             TrySendError::Full(spill) => TrySendError::Full(spill.file.clone()),
             TrySendError::Closed(spill) => TrySendError::Closed(spill.file.clone()),
         })
@@ -103,11 +176,12 @@ impl FileSpillManager {
         file: &PartitionFile,
         options: &FileSpillOptions,
         handler: &dyn FileSpillHandler,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         let mut attempt = 1;
         loop {
-            let Err(err) = handler.upload(file).await else {
-                return Ok(());
+            let err = match handler.upload(file).await {
+                Ok(elapsed) => return Ok(elapsed),
+                Err(err) => err,
             };
             if attempt == options.max_attempts {
                 error!(
@@ -191,7 +265,7 @@ impl LocalSpillHandler {
 
 #[async_trait]
 impl FileSpillHandler for LocalSpillHandler {
-    async fn upload(&self, file: &PartitionFile) -> Result<()> {
+    async fn upload(&self, file: &PartitionFile) -> Result<Duration> {
         ensure!(!file.is_active(), "Cannot spill an active partition file");
 
         let uid = file.uid();
@@ -206,7 +280,7 @@ impl FileSpillHandler for LocalSpillHandler {
 
         let blocks = Self::build_blocks(index, data)?;
         if blocks.is_empty() {
-            return Ok(());
+            return Ok(Duration::ZERO);
         }
 
         let ctx = WritingViewContext {
@@ -215,23 +289,15 @@ impl FileSpillHandler for LocalSpillHandler {
             data_size: stats.get_data_len(),
             app_stats,
         };
+        let started = Instant::now();
         self.remote_store.insert(ctx).await?;
-        Ok(())
+        Ok(started.elapsed())
     }
 
     async fn on_complete(&self, file: &PartitionFile, result: Result<()>) -> Result<()> {
-        use crate::metric::{GAUGE_LOCAL_DISK_SERVICE_USED, TOTAL_LOCALFILE_SPILLS};
-
-        if !file.complete_upload(result.is_ok()) {
+        if !file.complete_upload(result.is_ok()) || result.is_err() {
             return Ok(());
         }
-
-        if result.is_err() {
-            TOTAL_LOCALFILE_SPILLS.with_label_values(&["failed"]).inc();
-            return Ok(());
-        }
-
-        TOTAL_LOCALFILE_SPILLS.with_label_values(&["success"]).inc();
 
         let paths = file.to_paths()?;
         let io = file.io();
@@ -270,7 +336,7 @@ mod tests {
 
     #[async_trait]
     impl FileSpillHandler for MockSpillHandler {
-        async fn upload(&self, file: &PartitionFile) -> Result<()> {
+        async fn upload(&self, file: &PartitionFile) -> Result<Duration> {
             let id = file.storage_id() as usize;
             let attempt = self.attempts[id].fetch_add(1, SeqCst) + 1;
             self.started.send(self.in_flight.fetch_add(1, SeqCst) + 1)?;
@@ -278,8 +344,8 @@ mod tests {
             self.in_flight.fetch_sub(1, SeqCst);
 
             match id {
-                0 => Ok(()),
-                1 if attempt == 3 => Ok(()),
+                0 => Ok(Duration::ZERO),
+                1 if attempt == 3 => Ok(Duration::ZERO),
                 _ => anyhow::bail!("Simulated upload failure"),
             }
         }
@@ -322,7 +388,7 @@ mod tests {
         for _ in 0..3 {
             let file = files.get_writable_file()?;
             file.commit_write((1, INDEX_BLOCK_SIZE as u64).into())?;
-            assert!(manager.add(file).is_ok());
+            assert!(manager.add(file, SpillTrigger::FileSize).is_ok());
         }
 
         // Hold both workers inside upload before letting either attempt finish.

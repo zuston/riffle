@@ -54,7 +54,7 @@ use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
 use crate::store::local::local_disk::LocalDisk;
 use crate::store::local::options::{CreateOptions, WriteOptions};
 use crate::store::local::partition_file::{FilePath, PartitionFile, PartitionFiles};
-use crate::store::local::partition_file_spill::FileSpillManagerRef;
+use crate::store::local::partition_file_spill::{FileSpillManagerRef, SpillTrigger};
 use crate::store::local::read_options::{AheadOptions, IoMode, ReadOptions, ReadRange};
 use crate::store::local::{LocalDiskStorage, LocalIO, LocalfileStoreStat};
 use crate::util;
@@ -394,16 +394,20 @@ impl LocalFileStore {
         // spill on the file size
         if let Some(manager) = self.spill_manager.get() {
             if file.is_read_only() {
-                Self::trigger_spill(manager, file);
+                Self::trigger_spill(manager, file, SpillTrigger::FileSize);
             }
         }
 
         Ok(())
     }
 
-    fn trigger_spill(spill_manager: &FileSpillManagerRef, file: PartitionFile) -> bool {
+    fn trigger_spill(
+        spill_manager: &FileSpillManagerRef,
+        file: PartitionFile,
+        trigger: SpillTrigger,
+    ) -> bool {
         // The local write is already committed. A queue error must not replay it.
-        if let Err(err) = spill_manager.add(file) {
+        if let Err(err) = spill_manager.add(file, trigger) {
             let file = err.into_inner();
             error!(
                 "Failed to enqueue local spill for {} storage ID {}",
@@ -507,7 +511,7 @@ impl LocalFileStore {
                 }
                 // A writer may have appended more data since selection.
                 let bytes = file.file_stats().get_data_len();
-                if !Self::trigger_spill(manager, file) {
+                if !Self::trigger_spill(manager, file, SpillTrigger::DiskPressure) {
                     // The unbounded spill queue is closed. Leave other files writable.
                     return;
                 }
