@@ -73,7 +73,7 @@ struct Inner {
     high_watermark: f32,
     low_watermark: f32,
 
-    // for localfile -> remote storage
+    spill_watermarks: SpillWatermarks,
     in_flight_spill_bytes: AtomicU64,
 
     healthy_check_interval_sec: u64,
@@ -81,6 +81,30 @@ struct Inner {
     // only for the test case
     capacity_ref: OnceCell<Arc<AtomicU64>>,
     available_ref: OnceCell<Arc<AtomicU64>>,
+}
+
+struct SpillWatermarks {
+    high: f64,
+    low: f64,
+}
+
+impl SpillWatermarks {
+    fn from_config(config: &LocalfileStoreConfig) -> Self {
+        let options = config.async_spill.unwrap_or_default();
+        let high = options
+            .disk_spill_high_watermark_ratio
+            .unwrap_or(f64::from(config.disk_high_watermark));
+        let low = options
+            .disk_spill_low_watermark_ratio
+            .unwrap_or(f64::from(config.disk_low_watermark));
+        if options.spill_on_disk_pressure {
+            assert!(
+                0.0 < low && low < high && high <= 1.0,
+                "disk spill watermarks must satisfy 0 < low < high <= 1, got low={low}, high={high}"
+            );
+        }
+        Self { high, low }
+    }
 }
 
 impl LocalDisk {
@@ -91,6 +115,7 @@ impl LocalDisk {
     ) -> LocalDisk {
         let high_watermark = config.disk_high_watermark;
         let low_watermark = config.disk_low_watermark;
+        let spill_watermarks = SpillWatermarks::from_config(config);
         assert!(
             config.write_concurrency_per_disk > 0,
             "write_concurrency_per_disk must be greater than 0"
@@ -158,6 +183,7 @@ impl LocalDisk {
                 is_operation_normal: Arc::new(AtomicBool::new(true)),
                 high_watermark,
                 low_watermark,
+                spill_watermarks,
                 in_flight_spill_bytes: AtomicU64::new(0),
                 healthy_check_interval_sec: config.disk_healthy_check_interval_sec,
                 capacity_ref: Default::default(),
@@ -308,17 +334,21 @@ impl LocalDisk {
             .update(SeqCst, SeqCst, |current| current.saturating_sub(bytes));
     }
 
-    /// Additional bytes to reclaim after accounting for spills already in flight.
     pub fn bytes_to_reclaim(&self) -> Result<u64> {
-        if self.is_space_enough()? {
+        if self.is_corrupted()? {
             return Ok(0);
         }
 
+        let spill = &self.inner.spill_watermarks;
         let capacity = self.get_disk_capacity()?;
         let used = capacity.saturating_sub(self.get_disk_available()?);
-        // capacity_check resumes writes only strictly below the low watermark.
-        let low_watermark = (capacity as f64 * self.inner.low_watermark as f64).ceil() as u64;
-        let target_used = low_watermark.saturating_sub(1);
+        if capacity == 0 || used as f64 / capacity as f64 <= spill.high {
+            return Ok(0);
+        }
+        let mut target_used = (capacity as f64 * spill.low) as u64;
+        if target_used as f64 / capacity as f64 >= spill.low {
+            target_used = target_used.saturating_sub(1);
+        }
         let in_flight = self.inner.in_flight_spill_bytes.load(SeqCst);
         Ok(used.saturating_sub(target_used).saturating_sub(in_flight))
     }

@@ -150,10 +150,15 @@ pub struct KerberosSecurityConfig {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FileSpillOptions {
-    /// Upload files as soon as they reach single_partition_file_size_threshold.
+    // spill based on the single partition file size
     pub spill_on_file_size: bool,
-    /// Reclaim space on disks above the high watermark until below the low watermark.
+
+    // spill based on the disk capacity pressure
     pub spill_on_disk_pressure: bool,
+    pub disk_spill_high_watermark_ratio: Option<f64>,
+    pub disk_spill_low_watermark_ratio: Option<f64>,
+
+    // generic options for the async spill manager
     pub max_concurrency: usize,
     pub max_attempts: usize,
     pub retry_interval_ms: u64,
@@ -164,6 +169,8 @@ impl Default for FileSpillOptions {
         Self {
             spill_on_file_size: true,
             spill_on_disk_pressure: false,
+            disk_spill_high_watermark_ratio: None,
+            disk_spill_low_watermark_ratio: None,
             max_concurrency: 4,
             max_attempts: 3,
             retry_interval_ms: 1000,
