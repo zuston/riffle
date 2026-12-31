@@ -204,12 +204,17 @@ case "$ROLE" in
 
   run-tests)
     # ========== Run Full Integration Tests ==========
-    echo_info "Waiting for Riffle Servers to be ready..."
-    COORDINATOR_HOST=${COORDINATOR_HOST:-uniffle-coordinator}
-    COORDINATOR_TYPE=${COORDINATOR_TYPE:-uniffle}
-    RIFFLE_SERVER_1_HOST=${RIFFLE_SERVER_1_HOST:-riffle-server-1}
-    RIFFLE_SERVER_2_HOST=${RIFFLE_SERVER_2_HOST:-riffle-server-2}
-    wait_for_shuffle_servers
+    # Kubernetes supplies the full quorum after the operator verifies registration.
+    # Compose still needs to discover readiness using its own service names.
+    if [ -z "${COORDINATOR_QUORUM:-}" ]; then
+        echo_info "Waiting for Riffle Servers to be ready..."
+        COORDINATOR_HOST=${COORDINATOR_HOST:-uniffle-coordinator}
+        COORDINATOR_TYPE=${COORDINATOR_TYPE:-uniffle}
+        RIFFLE_SERVER_1_HOST=${RIFFLE_SERVER_1_HOST:-riffle-server-1}
+        RIFFLE_SERVER_2_HOST=${RIFFLE_SERVER_2_HOST:-riffle-server-2}
+        wait_for_shuffle_servers
+        COORDINATOR_QUORUM="${COORDINATOR_HOST}:21000"
+    fi
 
     # Run Spark SQL Integration Test
     echo_info "Running basic test..."
@@ -218,7 +223,7 @@ case "$ROLE" in
     # case1: with sql_set sqls
     if ./bin/spark-shell \
         --master local[1] \
-        --conf "spark.rss.coordinator.quorum=${COORDINATOR_HOST}:21000" \
+        --conf "spark.rss.coordinator.quorum=${COORDINATOR_QUORUM}" \
         -i /tmp/sql_set/basic.scala; then
         echo_info "Spark SQL test completed successfully!"
     else
@@ -240,7 +245,7 @@ case "$ROLE" in
     start_time=$(date +%s)
     if ./bin/spark-sql \
         --master local[1] \
-        --conf "spark.rss.coordinator.quorum=${COORDINATOR_HOST}:21000" \
+        --conf "spark.rss.coordinator.quorum=${COORDINATOR_QUORUM}" \
         -f "$MERGED_SQL"; then
         end_time=$(date +%s)
         duration=$((end_time - start_time))

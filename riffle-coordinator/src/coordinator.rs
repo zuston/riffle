@@ -64,6 +64,7 @@ impl Coordinator {
         let (shutdown_tx, mut grpc_shutdown) = watch::channel(());
         let mut http_shutdown = grpc_shutdown.clone();
         let http_application_manager = application_manager.clone();
+        let http_cluster_manager = cluster_manager.clone();
         let task = tokio::spawn(async move {
             info!("Starting gRPC server on {grpc_addr}");
             tokio::try_join!(
@@ -77,9 +78,14 @@ impl Coordinator {
                         .context("coordinator gRPC server failed")
                 },
                 async {
-                    http::serve(http_application_manager, http_listener, async move {
-                        let _ = http_shutdown.changed().await;
-                    })
+                    http::serve(
+                        http_application_manager,
+                        http_cluster_manager,
+                        http_listener,
+                        async move {
+                            let _ = http_shutdown.changed().await;
+                        },
+                    )
                     .await
                     .context("coordinator HTTP server failed")
                 },

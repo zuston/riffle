@@ -1,0 +1,4 @@
+.local/
+.venv/
+/target/
+.idea/

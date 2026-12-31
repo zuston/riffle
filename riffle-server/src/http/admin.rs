@@ -9,6 +9,27 @@ use serde::Deserialize;
 use std::str::FromStr;
 use strum_macros::{Display, EnumString};
 
+pub struct DecommissionHandler;
+
+impl Handler for DecommissionHandler {
+    fn get_route_method(&self) -> RouteMethod {
+        RouteMethod::new().get(decommission_status)
+    }
+
+    fn get_route_path(&self) -> String {
+        "/decommission".into()
+    }
+}
+
+#[handler]
+async fn decommission_status(
+) -> poem::Result<poem::web::Json<crate::server_state_manager::DecommissionStatus>> {
+    let manager = SERVER_STATE_MANAGER_REF
+        .get()
+        .ok_or_else(|| poem::Error::from_status(StatusCode::SERVICE_UNAVAILABLE))?;
+    Ok(poem::web::Json(manager.decommission_status()))
+}
+
 #[derive(Default)]
 pub struct AdminHandler;
 

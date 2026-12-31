@@ -189,13 +189,17 @@ impl ClusterManager {
         });
     }
 
-    /// Return every live registered shuffle server.
-    pub fn list_all(&self) -> Vec<ShuffleServerNode> {
+    /// Read each node and its heartbeat timestamp from the same registration.
+    pub(crate) fn live_nodes(&self) -> impl Iterator<Item = (ShuffleServerNode, Instant)> + '_ {
         self.servers
             .iter()
             .filter(|entry| entry.value().is_alive(self.heartbeat_timeout))
-            .map(|entry| entry.value().node.clone())
-            .collect()
+            .map(|entry| (entry.node.clone(), entry.last_heartbeat))
+    }
+
+    /// Return every live registered shuffle server.
+    pub fn list_all(&self) -> Vec<ShuffleServerNode> {
+        self.live_nodes().map(|(node, _)| node).collect()
     }
 
     pub fn list_available(&self, required_tags: &[String]) -> Vec<ShuffleServerNode> {
@@ -304,6 +308,17 @@ mod tests {
             .map(|node| node.id)
             .collect();
         assert_eq!(available_with_gpu, HashSet::from(["gpu-1".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn live_nodes_skip_expired_heartbeats_before_cleanup() {
+        let manager = ClusterManager::new(&Config::default());
+        manager.heartbeat(heartbeat("expired", &[]));
+        manager.servers.get_mut("expired").unwrap().last_heartbeat =
+            Instant::now() - manager.heartbeat_timeout - Duration::from_secs(1);
+        assert_eq!(manager.live_nodes().count(), 0);
+        manager.heartbeat(heartbeat("expired", &[]));
+        assert_eq!(manager.live_nodes().count(), 1);
     }
 
     #[tokio::test]
