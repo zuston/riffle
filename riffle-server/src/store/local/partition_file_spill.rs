@@ -1,10 +1,10 @@
 use super::partition_file::PartitionFile;
-use super::read_options::{ReadOptions, ReadRange};
+use super::read_options::{IoMode, ReadOptions, ReadRange};
 use super::LocalIO;
 use crate::app_manager::app_stats::AppStats;
 use crate::app_manager::application_identifier::ApplicationId;
 use crate::app_manager::request_context::{WritingData, WritingViewContext};
-use crate::config::FileSpillOptions;
+use crate::config::{FileSpillOptions, StorageType};
 use crate::error::WorkerError;
 use crate::metric::{
     GAUGE_LOCALFILE_SPILL_IN_FLIGHT_BYTES, GAUGE_LOCALFILE_SPILL_IN_FLIGHT_FILES,
@@ -12,11 +12,12 @@ use crate::metric::{
     LOCALFILE_SPILL_QUEUE_WAIT_SECONDS, LOCALFILE_SPILL_UPLOAD_BYTES_PER_SECOND,
     TOTAL_LOCALFILE_SPILLS,
 };
+use crate::raw_io::RawIO;
 use crate::runtime::manager::RuntimeManager;
 use crate::store::hybrid::PersistentStore;
 use crate::store::index_codec::{IndexCodec, INDEX_BLOCK_SIZE};
-use crate::store::Block;
-use anyhow::{ensure, Result};
+use crate::store::{Block, DataBytes};
+use anyhow::{bail, ensure, Result};
 use async_channel::{Sender, TrySendError};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -215,6 +216,23 @@ impl LocalSpillHandler {
         }
     }
 
+    async fn open_committed(file: &PartitionFile, path: &str, len: u64) -> Result<Arc<RawIO>> {
+        // SENDFILE returns a file handle so ObjectStore can read each chunk on demand.
+        let options = ReadOptions::default()
+            .with_io_mode(IoMode::SENDFILE)
+            .with_read_range(ReadRange::RANGE(0, len));
+        let DataBytes::RawIO(raw) = file.io().read(path, options).await? else {
+            bail!("Expected a RawIO handle for {path}");
+        };
+        ensure!(
+            raw.offset == 0 && raw.length == len,
+            "Unexpected RawIO range for {path}: offset {}, length {}, expected 0..{len}",
+            raw.offset,
+            raw.length
+        );
+        Ok(Arc::new(raw))
+    }
+
     async fn read_committed(file: &PartitionFile, path: &str, len: u64) -> Result<Bytes> {
         // The physical file may include direct I/O padding beyond the committed length.
         let options = ReadOptions::default().with_read_range(ReadRange::RANGE(0, len));
@@ -274,19 +292,29 @@ impl FileSpillHandler for LocalSpillHandler {
 
         let paths = file.to_paths()?;
         let stats = file.file_stats();
+        let data_len = stats.get_data_len();
+        let index_len = stats.get_index_len();
 
-        let index = Self::read_committed(file, &paths.index_path, stats.get_index_len()).await?;
-        let data = Self::read_committed(file, &paths.data_path, stats.get_data_len()).await?;
-
-        let blocks = Self::build_blocks(index, data)?;
-        if blocks.is_empty() {
-            return Ok(Duration::ZERO);
-        }
+        let data_blocks = match self.remote_store.storage_type().await {
+            StorageType::S3 | StorageType::GCS => WritingData::RawIO {
+                data: Self::open_committed(file, &paths.data_path, data_len).await?,
+                index: Self::open_committed(file, &paths.index_path, index_len).await?,
+            },
+            _ => {
+                let index = Self::read_committed(file, &paths.index_path, index_len).await?;
+                let data = Self::read_committed(file, &paths.data_path, data_len).await?;
+                let blocks = Self::build_blocks(index, data)?;
+                if blocks.is_empty() {
+                    return Ok(Duration::ZERO);
+                }
+                WritingData::Owned(blocks)
+            }
+        };
 
         let ctx = WritingViewContext {
             uid: uid.clone(),
-            data_blocks: WritingData::Owned(blocks),
-            data_size: stats.get_data_len(),
+            data_blocks,
+            data_size: data_len,
             app_stats,
         };
         let started = Instant::now();

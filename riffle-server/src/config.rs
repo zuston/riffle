@@ -103,7 +103,7 @@ pub struct ObjectStoreConfig {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MultipartUploadOptions {
-    /// Keep single-request uploads unless explicitly enabled.
+    /// Use multipart uploads by default for objects larger than chunk_size.
     pub enabled: bool,
     /// Objects up to this size (data plus index) use a single request.
     pub chunk_size: ByteSize,
@@ -114,7 +114,7 @@ pub struct MultipartUploadOptions {
 impl Default for MultipartUploadOptions {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             chunk_size: ByteSize::mib(8),
             concurrency: 2,
         }
